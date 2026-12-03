@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import EventKit
 import PDFKit
 import SchedulerCore
 
@@ -259,6 +260,34 @@ enum NativeChecks {
         check("invalid UTF-8 is rejected") {
             do { _ = try AttachmentProcessor.prepare(text: "", attachments: [Attachment(name: "bad.txt", data: Data([0xff, 0xfe, 0xfd]), kind: "txt")]); return false }
             catch { return true }
+        }
+        check("single-day all-day event stays on one day in EventKit") {
+            let store = EKEventStore()
+            let ekEvent = EKEvent(eventStore: store)
+            let event = ExtractedEvent(title: "全天单日", startLocal: "2026-12-05", endLocal: "2026-12-06", timeZone: "Asia/Shanghai", allDay: true)
+            let interval = try Temporal.interval(event)
+            CalendarRepository.applyTime(interval: interval, allDay: true, timeZone: "Asia/Shanghai", to: ekEvent)
+            return ekEvent.isAllDay
+                && Temporal.format(ekEvent.startDate, timeZone: "Asia/Shanghai") == "2026-12-05T00:00:00"
+                && Temporal.format(ekEvent.endDate, timeZone: "Asia/Shanghai") == "2026-12-05T23:59:59"
+        }
+        check("multi-day all-day event spans exact inclusive days in EventKit") {
+            let store = EKEventStore()
+            let ekEvent = EKEvent(eventStore: store)
+            let event = ExtractedEvent(title: "全天三日", startLocal: "2026-12-05", endLocal: "2026-12-08", timeZone: "Asia/Shanghai", allDay: true)
+            let interval = try Temporal.interval(event)
+            CalendarRepository.applyTime(interval: interval, allDay: true, timeZone: "Asia/Shanghai", to: ekEvent)
+            return ekEvent.isAllDay
+                && Temporal.format(ekEvent.startDate, timeZone: "Asia/Shanghai") == "2026-12-05T00:00:00"
+                && Temporal.format(ekEvent.endDate, timeZone: "Asia/Shanghai") == "2026-12-07T23:59:59"
+        }
+        check("timed event preserves exact start and end in EventKit") {
+            let store = EKEventStore()
+            let ekEvent = EKEvent(eventStore: store)
+            let event = ExtractedEvent(title: "定时会议", startLocal: "2026-12-05T14:00:00", endLocal: "2026-12-05T15:30:00", timeZone: "Asia/Shanghai", allDay: false)
+            let interval = try Temporal.interval(event)
+            CalendarRepository.applyTime(interval: interval, allDay: false, timeZone: "Asia/Shanghai", to: ekEvent)
+            return !ekEvent.isAllDay && ekEvent.startDate == interval.start && ekEvent.endDate == interval.end
         }
         print("\n\(passed) native checks passed, \(failed) failed. Synthetic local fixtures only; no Keychain, model calls or EventKit access.")
         return failed == 0 ? 0 : 1

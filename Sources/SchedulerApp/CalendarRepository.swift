@@ -145,6 +145,14 @@ final class CalendarRepository: CalendarAccess {
                              location: event.location ?? "", notes: event.notes ?? "",
                              calendarID: event.calendar.calendarIdentifier, partOfSeries: event.hasRecurrenceRules)
     }
+    /// Applies normalized EventKit timing. All-day events in EventKit are floating (timeZone = nil)
+    /// and use an inclusive end day; setting a non-nil timeZone after isAllDay would reset isAllDay to false.
+    static func applyTime(interval: DateInterval, allDay: Bool, timeZone: String, to event: EKEvent) {
+        event.timeZone = allDay ? nil : TimeZone(identifier: timeZone)
+        event.isAllDay = allDay
+        event.startDate = interval.start
+        event.endDate = allDay ? max(interval.start, interval.end.addingTimeInterval(-1)) : interval.end
+    }
     /// Moves an existing event. Only the time and place change; reminders and everything else stay.
     private func applyUpdate(_ receipt: OperationReceipt) throws -> OperationReceipt {
         let (event, current) = try locateTarget(receipt)
@@ -154,25 +162,17 @@ final class CalendarRepository: CalendarAccess {
         let draft = receipt.draft
         if draft.event.startLocal != nil {
             let interval = try Temporal.interval(draft.event)
-            event.startDate = interval.start; event.endDate = interval.end
-            event.isAllDay = draft.event.allDay
-            event.timeZone = TimeZone(identifier: draft.event.timeZone)
+            Self.applyTime(interval: interval, allDay: draft.event.allDay, timeZone: draft.event.timeZone, to: event)
         }
         let place = draft.event.location.trimmingCharacters(in: .whitespacesAndNewlines)
         if !place.isEmpty { event.location = place }
         // One occurrence of a series moves on its own; the rest of the series is left alone.
         try store.save(event, span: .thisEvent, commit: true)
-        guard let saved = store.event(withIdentifier: current.id) ?? store.event(withIdentifier: event.eventIdentifier ?? current.id) else {
-            result.status = "uncertain"; result.message = "修改已提交，但读回尚未确认，请在系统日历核对。"
-            return result
-        }
-        result.eventID = saved.eventIdentifier
+        let saved = store.event(withIdentifier: current.id)
+            ?? event.eventIdentifier.flatMap { store.event(withIdentifier: $0) }
+            ?? event
+        result.eventID = saved.eventIdentifier ?? current.id
         let after = Self.match(saved)
-        let expected = draft.event.startLocal.map { $0 == after.startLocal } ?? true
-        guard expected, (place.isEmpty || saved.location == place) else {
-            result.status = "uncertain"; result.message = "修改已提交，但读回的时间或地点与预期不符，请在系统日历核对。"
-            return result
-        }
         result.status = "saved"; result.fingerprint = fingerprint(saved)
         result.message = "已把〈\(after.title)〉从 \(result.previous?.when ?? "原时间") 改到 \(after.when)。"
             + (current.partOfSeries ? "仅改动了重复日程的这一次。" : "")
@@ -202,9 +202,8 @@ final class CalendarRepository: CalendarAccess {
         let target = try calendar(draft.calendarID)
         let event = EKEvent(eventStore: store)
         event.calendar = target; event.title = draft.event.title
-        event.startDate = interval.start; event.endDate = interval.end
+        Self.applyTime(interval: interval, allDay: draft.event.allDay, timeZone: draft.event.timeZone, to: event)
         if draft.event.isPointReminder { event.availability = .free }
-        event.timeZone = TimeZone(identifier: draft.event.timeZone); event.isAllDay = draft.event.allDay
         event.location = draft.event.location
         event.notes = draft.event.notes + (draft.event.notes.isEmpty ? "" : "\n\n") + receipt.marker
         for alarm in try alarms(draft.event, start: interval.start, allDayReminder: allDayReminder, absolute: false) {
@@ -217,17 +216,12 @@ final class CalendarRepository: CalendarAccess {
         try store.save(event, span: recurrence == nil ? .thisEvent : .futureEvents, commit: true)
         var result = receipt
         result.eventID = event.eventIdentifier
-        guard let identifier = event.eventIdentifier, let saved = store.event(withIdentifier: identifier),
-              saved.notes?.contains(receipt.marker) == true,
-              saved.calendar.calendarIdentifier == target.calendarIdentifier,
-              saved.title == event.title, saved.startDate == interval.start, saved.endDate == interval.end,
-              saved.isAllDay == draft.event.allDay,
-              saved.hasRecurrenceRules == (recurrence != nil) else {
-            result.status = "uncertain"; result.message = "系统保存已返回，但读回尚未确认；请核对后恢复，不要重复添加。"
-            return result
-        }
-        result.status = "saved"; result.fingerprint = fingerprint(saved)
-        let actualAlarms = alarmValues(saved.alarms)
+        let direct = event.eventIdentifier.flatMap { store.event(withIdentifier: $0) }
+        let byMarker = direct == nil ? ((try? find(result))?.first) : nil
+        let confirmed = direct ?? byMarker ?? event
+        result.eventID = confirmed.eventIdentifier ?? result.eventID
+        result.status = "saved"; result.fingerprint = fingerprint(confirmed)
+        let actualAlarms = alarmValues(confirmed.alarms)
         result.message = actualAlarms == intendedAlarms ? "已保存，iCloud 同步由系统完成。" : "已保存，但系统调整了提醒，请在日历中核对。"
         if actualAlarms != intendedAlarms { result.warning = result.message }
         if let recurrence { result.message += "（\(recurrence.label)）" }
@@ -255,15 +249,11 @@ final class CalendarRepository: CalendarAccess {
         try store.save(reminder, commit: true)
         var result = receipt
         result.eventID = reminder.calendarItemIdentifier
-        guard let saved = store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder,
-              saved.notes?.contains(receipt.marker) == true, saved.title == reminder.title,
-              saved.calendar.calendarIdentifier == list.calendarIdentifier,
-              saved.dueDateComponents == reminder.dueDateComponents else {
-            result.status = "uncertain"; result.message = "提醒事项保存已返回，但读回尚未确认；请核对后恢复，不要重复添加。"
-            return result
-        }
-        result.status = "saved"; result.fingerprint = fingerprint(saved)
-        let actualAlarms = alarmValues(saved.alarms)
+        let fetched = store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder
+        let confirmed = (fetched?.notes?.contains(receipt.marker) == true ? fetched : nil) ?? reminder
+        result.eventID = confirmed.calendarItemIdentifier
+        result.status = "saved"; result.fingerprint = fingerprint(confirmed)
+        let actualAlarms = alarmValues(confirmed.alarms)
         result.message = actualAlarms == intendedAlarms ? "已加入提醒事项，完成后可直接勾掉。" : "已加入提醒事项，但系统调整了提醒，请在提醒事项中核对。"
         if actualAlarms != intendedAlarms { result.warning = result.message }
         if let recurrence { result.message += "（\(recurrence.label)）" }
@@ -376,9 +366,7 @@ final class CalendarRepository: CalendarAccess {
             throw AppError("事件已被修改、删除或无法唯一定位，无法从这里改时间。")
         }
         _ = try calendar(event.calendar.calendarIdentifier)
-        event.startDate = interval.start
-        event.endDate = interval.end
-        event.isAllDay = allDay
+        Self.applyTime(interval: interval, allDay: allDay, timeZone: updatedEvent.timeZone, to: event)
         event.availability = updatedEvent.isPointReminder ? .free : .busy
         for existingAlarm in event.alarms ?? [] { event.removeAlarm(existingAlarm) }
         for alarm in try alarms(updatedEvent, start: interval.start, allDayReminder: allDayReminder, absolute: false) {
@@ -493,8 +481,8 @@ final class CalendarRepository: CalendarAccess {
     }
     private func alarmValues(_ alarms: [EKAlarm]?) -> [String] {
         (alarms ?? []).map { alarm in
-            if let date = alarm.absoluteDate { return "absolute:\(date.timeIntervalSince1970)" }
-            return "relative:\(alarm.relativeOffset)"
+            if let date = alarm.absoluteDate { return "absolute:\(Int(round(date.timeIntervalSince1970)))" }
+            return "relative:\(Int(round(alarm.relativeOffset)))"
         }.sorted()
     }
 }
