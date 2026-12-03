@@ -213,11 +213,28 @@ enum NativeChecks {
             let scanned = Attachment(name: "scan.pdf", data: pdfData, kind: "pdf", pageCount: 2, firstPage: 1, lastPage: 1)
             return !AttachmentProcessor.hasUsableText(document) && scanned.requiresVision
         }
-        check("text mode is refused when the selected pages hold no words") {
+        check("text mode falls back to page rendering when selected pages hold no words") {
             let empty = Attachment(name: "scan.pdf", data: pdfData, kind: "pdf", pageCount: 2, firstPage: 1, lastPage: 1,
                                    hasTextLayer: true, sendAsText: true)
-            do { _ = try AttachmentProcessor.prepare(text: "", attachments: [empty]); return false }
-            catch { return true }
+            let result = try AttachmentProcessor.prepare(text: "", attachments: [empty])
+            return result.images.count == 1 && result.text.isEmpty
+        }
+        check("native Vision OCR extracts text from an image") {
+            let recognized = AttachmentProcessor.recognizeText(in: [ImagePart(label: "probe.jpg", jpeg: jpeg)])
+            return recognized.contains("A42F19") && recognized.contains("probe.jpg")
+        }
+        check("diagnostics keep latest 10 entries with private permissions and can clear") {
+            let store = try LocalStore(directory: directory)
+            try store.clearDiagnostics()
+            for i in 0..<12 {
+                try store.saveDiagnostic(DiagnosticEntry(providerID: "kimi", providerName: "Kimi", model: "kimi-k2.6",
+                                                         httpStatus: 200, parsedEventCount: i, rawResponseSnippet: "resp-\(i)"))
+            }
+            let loaded = store.loadDiagnostics()
+            let perms = try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("diagnostics.json").path)[.posixPermissions] as? NSNumber
+            guard loaded.count == 10 && loaded.first?.parsedEventCount == 11 && perms?.intValue == 0o600 else { return false }
+            try store.clearDiagnostics()
+            return store.loadDiagnostics().isEmpty
         }
         check("text attachments carry the documented marker") {
             let result = try AttachmentProcessor.prepare(text: "原文", attachments: [Attachment(name: "notice.txt", data: Data("下周一交材料".utf8), kind: "txt")])

@@ -82,7 +82,7 @@ public struct AppPreferences: Codable, Sendable {
         set { customAllDayReminder = newValue }
     }
     public var confirmBeforeAdding: Bool {
-        get { confirmationRequired ?? true }
+        get { confirmationRequired ?? false }
         set { confirmationRequired = newValue }
     }
     public init() {}
@@ -307,4 +307,36 @@ public struct OperationReceipt: Codable, Identifiable, Sendable {
         createdAt = Date(); message = ""
     }
     public var marker: String { "[iCloudScheduler:\(id.uuidString)]" }
+}
+
+/// Sanitized record of a recent upstream model call for local troubleshooting.
+public struct DiagnosticEntry: Codable, Identifiable, Equatable, Sendable {
+    public var id: UUID
+    public var timestamp: Date
+    public var providerID: String
+    public var providerName: String
+    public var model: String
+    public var httpStatus: Int?
+    public var usedFallbackParams: Bool
+    public var usedLocalOCR: Bool
+    public var parsedEventCount: Int
+    public var rawResponseSnippet: String
+    public var errorMessage: String?
+
+    public init(id: UUID = UUID(), timestamp: Date = Date(), providerID: String, providerName: String,
+                model: String, httpStatus: Int? = nil, usedFallbackParams: Bool = false,
+                usedLocalOCR: Bool = false, parsedEventCount: Int = 0,
+                rawResponseSnippet: String = "", errorMessage: String? = nil) {
+        self.id = id
+        self.timestamp = timestamp
+        self.providerID = providerID
+        self.providerName = providerName
+        self.model = model
+        self.httpStatus = httpStatus
+        self.usedFallbackParams = usedFallbackParams
+        self.usedLocalOCR = usedLocalOCR
+        self.parsedEventCount = parsedEventCount
+        self.rawResponseSnippet = String(rawResponseSnippet.prefix(4000))
+        self.errorMessage = errorMessage
+    }
 }

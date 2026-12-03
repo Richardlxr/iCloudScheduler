@@ -15,6 +15,7 @@ protocol CalendarAccess {
     func conflicts(for draft: Draft) throws -> [String]
     func matches(for draft: Draft, now: Date) throws -> [CalendarMatch]
     func save(_ receipt: OperationReceipt, allDayReminder: AllDayReminder) throws -> OperationReceipt
+    func reschedule(_ receipt: OperationReceipt, startLocal: String, endLocal: String?, allDay: Bool, allDayReminder: AllDayReminder) throws -> OperationReceipt
     func reconcile(_ receipt: OperationReceipt) throws -> OperationReceipt
     func undo(_ receipt: OperationReceipt) throws -> OperationReceipt
 }
@@ -328,6 +329,66 @@ final class CalendarRepository: CalendarAccess {
             result.status = "uncertain"
             result.message = matches.isEmpty ? "暂未找到事件。可能仍在同步，请检查系统日历；不会自动重建。" : "发现多个同标记事件，请在系统日历核对。"
         }
+        return result
+    }
+    func reschedule(_ receipt: OperationReceipt, startLocal: String, endLocal: String?, allDay: Bool, allDayReminder: AllDayReminder) throws -> OperationReceipt {
+        guard receipt.status == "saved", receipt.draft.intent == .add,
+              let originalFingerprint = receipt.fingerprint else {
+            throw AppError("这条记录无法直接改时间，请在系统日历处理。")
+        }
+        var updatedEvent = receipt.draft.event
+        updatedEvent.startLocal = startLocal
+        updatedEvent.endLocal = endLocal
+        updatedEvent.allDay = allDay
+        let interval = try Temporal.interval(updatedEvent)
+        var result = receipt
+        result.draft.event = updatedEvent
+        result.warning = nil
+
+        if receipt.draft.usesReminders {
+            guard hasReminderAccess else { throw AppError("需要提醒事项权限。") }
+            guard let id = receipt.eventID, let reminder = store.calendarItem(withIdentifier: id) as? EKReminder,
+                  reminder.notes?.contains(receipt.marker) == true, fingerprint(reminder) == originalFingerprint else {
+                throw AppError("这条待办已被修改、完成或删除，无法从这里改时间。")
+            }
+            _ = try calendar(reminder.calendar.calendarIdentifier, reminders: true)
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = TimeZone(identifier: updatedEvent.timeZone) ?? .current
+            let fields: Set<Calendar.Component> = allDay ? [.year, .month, .day] : [.year, .month, .day, .hour, .minute]
+            reminder.dueDateComponents = gregorian.dateComponents(fields, from: interval.start)
+            for existingAlarm in reminder.alarms ?? [] { reminder.removeAlarm(existingAlarm) }
+            for alarm in try alarms(updatedEvent, start: interval.start, allDayReminder: allDayReminder, absolute: true) {
+                reminder.addAlarm(alarm)
+            }
+            try store.save(reminder, commit: true)
+            if let saved = store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder {
+                result.fingerprint = fingerprint(saved)
+            }
+            result.message = "已调整时间，并更新到提醒事项。"
+            return result
+        }
+
+        guard hasAccess else { throw AppError("需要日历权限。") }
+        let matches = try find(receipt)
+        let series = receipt.draft.event.recurrence != nil
+        guard matches.count == 1, let event = matches.first, event.hasRecurrenceRules == series,
+              fingerprint(event) == originalFingerprint else {
+            throw AppError("事件已被修改、删除或无法唯一定位，无法从这里改时间。")
+        }
+        _ = try calendar(event.calendar.calendarIdentifier)
+        event.startDate = interval.start
+        event.endDate = interval.end
+        event.isAllDay = allDay
+        event.availability = updatedEvent.isPointReminder ? .free : .busy
+        for existingAlarm in event.alarms ?? [] { event.removeAlarm(existingAlarm) }
+        for alarm in try alarms(updatedEvent, start: interval.start, allDayReminder: allDayReminder, absolute: false) {
+            event.addAlarm(alarm)
+        }
+        try store.save(event, span: series ? .futureEvents : .thisEvent, commit: true)
+        let saved = event.eventIdentifier.flatMap { store.event(withIdentifier: $0) } ?? event
+        result.eventID = saved.eventIdentifier ?? result.eventID
+        result.fingerprint = fingerprint(saved)
+        result.message = "已调整时间，iCloud 同步由系统完成。"
         return result
     }
     func undo(_ receipt: OperationReceipt) throws -> OperationReceipt {

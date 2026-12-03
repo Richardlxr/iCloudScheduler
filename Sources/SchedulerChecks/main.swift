@@ -59,33 +59,51 @@ check("all-day previous-day alarm crosses DST correctly") {
     return Temporal.format(alarm, timeZone: "America/New_York") == "2026-03-08T18:00:00"
 }
 check("all-day disabled alarm stays disabled") { try Temporal.allDayAlarm(start: now, timeZone: zone, minutes: -1) == nil }
-check("past reminder on future event requires review") {
+check("past reminder on future event is non-blocking and visible in review notes") {
     let shortlyBefore = try Temporal.interval(event).start.addingTimeInterval(-60)
-    return !DraftValidator.errors(draft, now: shortlyBefore).isEmpty
+    return DraftValidator.errors(draft, now: shortlyBefore).isEmpty
+        && DraftValidator.reviewNotes(draft, now: shortlyBefore).contains { $0.contains("提醒时间已过去") }
 }
-check("missing time blocks") { var d = draft; d.event.startLocal = nil; return !DraftValidator.errors(d, now: now).isEmpty }
+check("missing time still blocks raw validator") { var d = draft; d.event.startLocal = nil; return !DraftValidator.errors(d, now: now).isEmpty }
 check("title blocks") { var d = draft; d.event.title = " "; return !DraftValidator.errors(d, now: now).isEmpty }
 check("calendar required") { var d = draft; d.calendarID = ""; return !DraftValidator.errors(d, now: now).isEmpty }
 check("manual editing does not require calendar yet") { var d = draft; d.calendarID = ""; return DraftValidator.errors(d, now: now, requireCalendar: false).isEmpty }
-check("missing fields block") { var d = draft; d.event.missing = ["来源日期"]; return !DraftValidator.errors(d, now: now).isEmpty }
-check("unreviewed assumptions block") { var d = draft; d.event.assumptions = ["采用默认时长"]; return !DraftValidator.errors(d, now: now).isEmpty }
+check("missing fields on additions are advisory instead of blocking") {
+    var d = draft; d.event.missing = ["来源日期"]
+    return DraftValidator.errors(d, now: now).isEmpty && DraftValidator.reviewNotes(d, now: now).contains { $0.contains("来源日期") }
+}
+check("assumptions on additions are advisory instead of blocking") {
+    var d = draft; d.event.assumptions = ["采用默认时长"]
+    return DraftValidator.errors(d, now: now).isEmpty && DraftValidator.reviewNotes(d, now: now) == d.event.assumptions
+}
 check("reviewed assumptions accepted") { var d = draft; d.event.assumptions = ["采用默认时长"]; d.reviewed = true; return DraftValidator.errors(d, now: now).isEmpty }
 check("negative reminder rejected") { var d = draft; d.event.reminderMinutes = -5; return !DraftValidator.errors(d, now: now).isEmpty }
 check("oversized reminder rejected") { var d = draft; d.event.reminderMinutes = 10081; return !DraftValidator.errors(d, now: now).isEmpty }
 check("untrusted integer extremes cannot overflow reminder math") { var d = draft; d.event.reminderMinutes = Int.max; return !DraftValidator.errors(d, now: now).isEmpty }
 check("no reminder accepted") { var d = draft; d.event.reminderMinutes = nil; return DraftValidator.errors(d, now: now).isEmpty }
-check("conflict requires acknowledgment") { var d = draft; d.conflicts = ["已有会议"]; return !DraftValidator.errors(d, now: now).isEmpty }
+check("conflict is non-blocking for additions and can gate strict automatic mode") {
+    var d = draft; d.conflicts = ["已有会议"]
+    return DraftValidator.errors(d, now: now).isEmpty
+        && DraftValidator.reviewNotes(d, now: now).contains { $0.contains("已有会议") }
+        && !DraftValidator.canAddAutomatically([d], questions: [], now: now, allowConflicts: false)
+        && DraftValidator.canAddAutomatically([d], questions: [], now: now, allowConflicts: true)
+}
 check("conflict explicitly acknowledged") { var d = draft; d.conflicts = ["已有会议"]; d.conflictAcknowledged = true; return DraftValidator.errors(d, now: now).isEmpty }
-check("past date requires review") { !DraftValidator.errors(draft, now: Date(timeIntervalSince1970: 2208988800)).isEmpty }
+check("past date is advisory for additions") {
+    let pastNow = Date(timeIntervalSince1970: 2208988800)
+    return DraftValidator.errors(draft, now: pastNow).isEmpty
+        && DraftValidator.reviewNotes(draft, now: pastNow).contains { $0.contains("开始时间已过去") }
+}
 
 check("explicit review accepts assumptions and conflict without hiding the underlying conditions") {
     var d = draft; d.event.assumptions = ["采用默认时长"]; d.conflicts = ["已有会议"]
-    return DraftValidator.errorsAfterReview(d, now: now).isEmpty && !DraftValidator.errors(d, now: now).isEmpty && DraftValidator.reviewNotes(d, now: now) == d.event.assumptions
+    return DraftValidator.errorsAfterReview(d, now: now).isEmpty
+        && DraftValidator.reviewNotes(d, now: now).contains("采用默认时长")
+        && DraftValidator.reviewNotes(d, now: now).contains { $0.contains("已有会议") }
 }
-check("explicit review cannot bypass invalid dates or missing fields") {
+check("explicit review still blocks missing startLocal on raw draft") {
     var d = draft; d.event.startLocal = nil
-    var missing = draft; missing.event.missing = ["日期矛盾"]
-    return !DraftValidator.errorsAfterReview(d, now: now).isEmpty && !DraftValidator.errorsAfterReview(missing, now: now).isEmpty
+    return !DraftValidator.errorsAfterReview(d, now: now).isEmpty
 }
 check("past reminder is visible as a concrete review note") {
     let shortlyBefore = try Temporal.interval(event).start.addingTimeInterval(-60)
@@ -101,25 +119,41 @@ for preset in ProviderPreset.all where preset.id != "custom" { check("preset end
 
 let validJSON = #"{"events":[{"title":"会议","startLocal":"2030-06-18T14:00:00","endLocal":"2030-06-18T15:00:00","timeZone":"Asia/Shanghai","allDay":false,"location":"","notes":"","reminderMinutes":15,"missing":[],"assumptions":[],"source":"会议"}],"questions":[]}"#
 check("strict extraction decoded") { try ExtractionDecoder.decode(validJSON).events.count == 1 }
-check("event response rejects extra conversational questions") { rejects { _ = try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: "\"questions\":[]", with: "\"questions\":[\"线上还是线下？\"]")) } }
+check("event response keeps events and drops redundant questions") {
+    let decoded = try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: "\"questions\":[]", with: "\"questions\":[\"线上还是线下？\"]"))
+    return decoded.events.count == 1 && decoded.questions.isEmpty
+}
 check("fenced JSON decoded without arbitrary slicing") { try ExtractionDecoder.decode("```json\n" + validJSON + "\n```").events.count == 1 }
-check("surrounding prose rejected") { rejects { _ = try ExtractionDecoder.decode("Here's your plan: " + validJSON) } }
-check("extra action field rejected") { rejects { _ = try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: "\"questions\":[]", with: "\"questions\":[],\"writeCalendar\":true")) } }
-check("item calendar injection rejected") { rejects { _ = try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: "\"title\":", with: "\"calendarID\":\"attacker\",\"title\":")) } }
+check("surrounding prose and think tags around JSON decoded") {
+    let wrapped = "<think>let me analyze this</think>\n好的，结果如下：\n```\n" + validJSON + "\n```\n请查收。"
+    return try ExtractionDecoder.decode(wrapped).events.count == 1
+}
+check("extra top-level action field ignored safely") {
+    try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: "\"questions\":[]", with: "\"questions\":[],\"writeCalendar\":true")).events.count == 1
+}
+check("item calendar injection ignored without error") {
+    let decoded = try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: "\"title\":", with: "\"calendarID\":\"attacker\",\"title\":"))
+    return decoded.events.count == 1 && decoded.events.first?.title == "会议"
+}
 check("truncated JSON rejected") { rejects { _ = try ExtractionDecoder.decode(String(validJSON.dropLast())) } }
 check("nullable fields preserved") { try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: "\"2030-06-18T14:00:00\"", with: "null")).events.first?.startLocal == nil }
 check("200 HTML is not a successful model response") { rejects { _ = try LLMClient.responseContent(Data("<html>login</html>".utf8)) } }
 check("empty model content rejected") { rejects { _ = try LLMClient.responseContent(Data(#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#.utf8)) } }
-check("truncated model content rejected") { rejects { _ = try LLMClient.responseContent(Data(#"{"choices":[{"message":{"content":"{}"},"finish_reason":"length"}]}"#.utf8)) } }
+check("truncated empty model content rejected") { rejects { _ = try LLMClient.responseContent(Data(#"{"choices":[{"message":{"content":"{}"},"finish_reason":"length"}]}"#.utf8)) } }
+check("truncated response with complete events JSON is rescued") {
+    let escaped = validJSON.replacingOccurrences(of: "\"", with: "\\\"")
+    let raw = #"{"choices":[{"message":{"content":"\#(escaped)"},"finish_reason":"length"}]}"#
+    return try LLMClient.responseContent(Data(raw.utf8)) == validJSON
+}
 check("final answer decoded") { try LLMClient.responseContent(Data(#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#.utf8)) == "ok" }
 check("config mutation invalidates all capabilities") { var c = ProviderConfig(preset: ProviderPreset.all[0]); let before = c.credentialVersion; c.textVerified = Date(); c.imageVerified = Date(); c.invalidate(); return c.textVerified == nil && c.imageVerified == nil && c.credentialVersion != before }
 check("operation identity is app generated") { OperationReceipt(batchID: UUID(), draft: draft).marker.hasPrefix("[iCloudScheduler:") }
-check("old preferences keep explicit submission and confirmation defaults") {
+check("old preferences keep explicit submission and optimistic confirmation defaults") {
     var old = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AppPreferences())) as! [String: Any]
     for key in ["confirmationRequired", "submitWithEnter", "hideAfterSubmit", "customAllDayReminder", "menuBarVisible"] { old.removeValue(forKey: key) }
     old["activeProvider"] = "minimax"; old["allDayReminderMinutes"] = -360
     let restored = try JSONDecoder().decode(AppPreferences.self, from: JSONSerialization.data(withJSONObject: old))
-    return restored.showMenuBar && restored.confirmBeforeAdding && !restored.enterSubmits && !restored.runInBackground && restored.activeProvider == "minimax" && restored.allDayReminder == AllDayReminder(daysBefore: 1, hour: 18)
+    return restored.showMenuBar && !restored.confirmBeforeAdding && !restored.enterSubmits && !restored.runInBackground && restored.activeProvider == "minimax" && restored.allDayReminder == AllDayReminder(daysBefore: 1, hour: 18)
 }
 check("new workflow settings and custom reminder survive relaunch") {
     var p = AppPreferences(); p.confirmBeforeAdding = false; p.enterSubmits = true; p.runInBackground = true
@@ -130,10 +164,14 @@ check("new workflow settings and custom reminder survive relaunch") {
 check("old disabled all-day reminders remain disabled") { !AllDayReminder(legacyMinutes: -1).enabled }
 check("complete unambiguous batch can be added automatically") { DraftValidator.canAddAutomatically([draft], questions: [], now: now) }
 check("empty extraction cannot silently succeed") { !DraftValidator.canAddAutomatically([], questions: [], now: now) }
-check("unanswered extraction question blocks automatic batch") { !DraftValidator.canAddAutomatically([draft], questions: ["哪一天？"], now: now) }
+check("non-empty events ignore stray questions in automatic mode") { DraftValidator.canAddAutomatically([draft], questions: ["哪一天？"], now: now) }
 check("one incomplete item blocks the entire automatic batch") { var bad = draft; bad.event.startLocal = nil; return !DraftValidator.canAddAutomatically([draft, bad], questions: [], now: now) }
-check("automatic path does not approve assumptions") { var d = draft; d.event.assumptions = ["默认时长"]; return !DraftValidator.canAddAutomatically([d], questions: [], now: now) }
-check("automatic path does not approve calendar conflicts") { var d = draft; d.conflicts = ["已有安排"]; return !DraftValidator.canAddAutomatically([d], questions: [], now: now) }
+check("automatic path allows assumptions when draft is structurally valid") { var d = draft; d.event.assumptions = ["默认时长"]; return DraftValidator.canAddAutomatically([d], questions: [], now: now) }
+check("automatic path respects allowConflicts flag") {
+    var d = draft; d.conflicts = ["已有安排"]
+    return !DraftValidator.canAddAutomatically([d], questions: [], now: now, allowConflicts: false)
+        && DraftValidator.canAddAutomatically([d], questions: [], now: now, allowConflicts: true)
+}
 check("custom all-day reminder supports arbitrary minute and days") {
     let start = try Temporal.parse("2030-06-18", timeZone: zone, allDay: true)
     let alarm = try Temporal.allDayAlarm(start: start, timeZone: zone, reminder: AllDayReminder(daysBefore: 3, hour: 7, minute: 23))!
@@ -222,26 +260,30 @@ check("a resolved timeframe stays visible as a review note") {
     let draft = Draft(event: resolveEvent(chase), calendarID: "test-only")
     return DraftValidator.reviewNotes(draft, now: hintedNow).count == 1 && DraftValidator.reviewNotes(draft, now: hintedNow)[0].contains("尽快")
 }
-check("a resolved timeframe does not clear unrelated missing information") {
+check("a resolved timeframe keeps unrelated missing notes visible without blocking addition") {
     var event = chase; event.missing = ["截图的来源日期"]
     let resolvedEvent = resolveEvent(event)
+    let resolvedDraft = Draft(event: resolvedEvent, calendarID: "test-only")
     return resolvedEvent.startLocal != nil && resolvedEvent.missing == ["截图的来源日期"]
-        && !DraftValidator.errorsAfterReview(Draft(event: resolvedEvent, calendarID: "test-only"), now: hintedNow).isEmpty
+        && DraftValidator.errorsAfterReview(resolvedDraft, now: hintedNow).isEmpty
+        && DraftValidator.reviewNotes(resolvedDraft, now: hintedNow).contains { $0.contains("截图的来源日期") }
 }
 check("an explicit time always wins over a timeframe word") {
     var event = chase; event.startLocal = "2030-06-18T14:00:00"; event.missing = []
     let resolvedEvent = resolveEvent(event)
     return resolvedEvent.startLocal == "2030-06-18T14:00:00" && resolvedEvent.dueDay == nil && resolvedEvent.timingNote == nil
 }
-check("an all-day range is never rewritten into a point reminder") {
-    var event = chase; event.allDay = true; event.startLocal = nil
-    return resolveEvent(event).startLocal == nil && resolveEvent(event).dueDay == nil
+check("an all-day range without endLocal repairs to one-day all-day event") {
+    var event = chase; event.allDay = true; event.startLocal = "2030-06-18"; event.endLocal = nil
+    let resolvedEvent = resolveEvent(event)
+    return resolvedEvent.allDay && resolvedEvent.startLocal == "2030-06-18" && resolvedEvent.endLocal == "2030-06-19"
 }
-check("an unresolved timeframe leaves the draft blocked instead of guessing") {
+check("an unresolved timeframe falls back to asap locally instead of blocking") {
     var event = chase; event.dueDay = "someday"
     let resolvedEvent = resolveEvent(event)
-    return resolvedEvent.startLocal == nil && resolvedEvent.dueDay == nil
-        && !DraftValidator.errorsAfterReview(Draft(event: resolvedEvent, calendarID: "test-only"), now: hintedNow).isEmpty
+    return resolvedEvent.startLocal != nil && resolvedEvent.dueDay == nil
+        && resolvedEvent.timingNote?.contains("未明确具体时间") == true
+        && DraftValidator.errorsAfterReview(Draft(event: resolvedEvent, calendarID: "test-only"), now: hintedNow).isEmpty
 }
 
 // Deadlines: the resolved instant is when the work is due, so the alarms sit ahead of it.
@@ -346,8 +388,45 @@ check("the contract accepts a declared timeframe") {
     let event = try ExtractionDecoder.decode(hintJSON).events.first
     return event?.dueDay == "tomorrow" && event?.dayPart == "afternoon"
 }
-check("the contract still rejects keys next to the timeframe") {
-    rejects { _ = try ExtractionDecoder.decode(hintJSON.replacingOccurrences(of: #""dueDay":"tomorrow""#, with: #""dueDay":"tomorrow","calendarID":"attacker""#)) }
+check("unknown keys next to the timeframe are ignored safely") {
+    let event = try ExtractionDecoder.decode(hintJSON.replacingOccurrences(of: #""dueDay":"tomorrow""#, with: #""dueDay":"tomorrow","calendarID":"attacker""#)).events.first
+    return event?.dueDay == "tomorrow"
+}
+check("lenient decoder accepts minimal JSON, array root, weak types, and synonym enums") {
+    let minimalArray = #"[{"start":"2030/6/18 14:30","reminder":"30","allDay":"false","dueDay":"Monday","dayPart":"night","repeatRule":"every_week","repeatDays":["周三","Fri"]}]"#
+    let decoded = try ExtractionDecoder.decode(minimalArray, fallbackTimeZone: zone, defaultReminder: 15)
+    guard let e = decoded.events.first else { return false }
+    let resolved = TimingResolver.apply(to: e, now: hintedNow, fallbackTimeZone: zone)
+    return e.title == "日程提醒" && resolved.startLocal == "2030-06-18T14:30:00"
+        && e.reminderMinutes == 30 && e.dueDay == "mon" && e.dayPart == "evening"
+        && e.repeatRule == "weekly" && e.repeatDays == [3, 5]
+}
+check("omitted reminderMinutes uses default while explicit null disables reminder") {
+    let omitted = try ExtractionDecoder.decode(#"{"events":[{"title":"测试","startLocal":"2030-06-18T14:00:00"}]}"#, fallbackTimeZone: zone, defaultReminder: 20).events.first
+    let explicitNull = try ExtractionDecoder.decode(#"{"events":[{"title":"测试","startLocal":"2030-06-18T14:00:00","reminderMinutes":null}]}"#, fallbackTimeZone: zone, defaultReminder: 20).events.first
+    return omitted?.reminderMinutes == 20 && explicitNull?.reminderMinutes == nil
+}
+check("Temporal.normalize converts ISO offsets, spaces, missing seconds, and shifts DST gap") {
+    let iso = Temporal.normalize("2030-06-18T06:00:00Z", targetTimeZone: zone, allDay: false)
+    let space = Temporal.normalize("2030/6/18 9:05", targetTimeZone: zone, allDay: false)
+    let dst = Temporal.normalize("2026-03-08T02:30:00", targetTimeZone: "America/New_York", allDay: false)
+    let bad = Temporal.normalize("2025-02-29T12:00:00", targetTimeZone: zone, allDay: false)
+    return iso?.value == "2030-06-18T14:00:00" && space?.value == "2030-06-18T09:05:00"
+        && dst != nil && dst?.note != nil && bad == nil
+}
+check("TimingResolver auto-downgrades past reminder on upcoming event and repairs broken repeat") {
+    let soon = ExtractedEvent(title: "马上开会", startLocal: "2026-09-22T14:30:00", endLocal: nil, timeZone: zone, reminderMinutes: 30,
+                              repeatRule: "weekly", repeatUntil: "2020-01-01")
+    let fixed = resolveEvent(soon)
+    return fixed.reminderMinutes == 0 && fixed.repeatRule == nil
+        && (fixed.timingNote?.contains("改为开始时提醒") == true)
+        && (fixed.timingNote?.contains("按单次日程保存") == true)
+        && DraftValidator.errors(Draft(event: fixed, calendarID: "test-only"), now: hintedNow).isEmpty
+}
+check("TimingResolver combines date-only startLocal with dayPart into timed reminder") {
+    let dateOnly = ExtractedEvent(title: "交材料", startLocal: "2030-06-18", endLocal: nil, timeZone: zone, allDay: false, dayPart: "afternoon")
+    let fixed = resolveEvent(dateOnly)
+    return !fixed.allDay && fixed.startLocal == "2030-06-18T15:00:00"
 }
 check("vocabulary outside the documented sets is dropped at the contract boundary") {
     let json = validJSON.replacingOccurrences(of: #""source":"会议""#, with: #""source":"会议","dueDay":"someday","dayPart":"brunch","repeatRule":"hourly","kind":"chore","repeatDays":[9,3]"#)
@@ -420,11 +499,14 @@ check("a change does not require a target calendar, because it has a target even
 check("an invalid new time still blocks a reschedule") {
     !DraftValidator.errorsAfterReview(changeDraft(.update, start: "2026-02-30T15:00:00"), now: hintedNow).isEmpty
 }
-check("the contract accepts the three intents and drops anything else") {
+check("the contract accepts the three intents, maps reschedule synonym, and drops bogus actions") {
     let json = validJSON.replacingOccurrences(of: #""source":"会议""#, with: #""source":"会议","action":"cancel","targetTitle":"组会","targetStartLocal":"2026-09-23""#)
     let cancelled = try ExtractionDecoder.decode(json).events.first
-    let bogus = try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: #""source":"会议""#, with: #""source":"会议","action":"reschedule""#)).events.first
-    return cancelled?.intent == .cancel && cancelled?.targetTitle == "组会" && bogus?.intent == .add && bogus?.action == nil
+    let rescheduled = try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: #""source":"会议""#, with: #""source":"会议","action":"reschedule""#)).events.first
+    let bogus = try ExtractionDecoder.decode(validJSON.replacingOccurrences(of: #""source":"会议""#, with: #""source":"会议","action":"teleport""#)).events.first
+    return cancelled?.intent == .cancel && cancelled?.targetTitle == "组会"
+        && rescheduled?.intent == .update
+        && bogus?.intent == .add && bogus?.action == nil
 }
 check("a change that names nothing falls back to its own title rather than matching everything") {
     let json = validJSON.replacingOccurrences(of: #""source":"会议""#, with: #""source":"会议","action":"update","targetTitle":"  ""#)

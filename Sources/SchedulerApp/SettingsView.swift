@@ -48,7 +48,7 @@ struct AppSettingsView: View {
     private var privacy: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("清楚了解哪些内容会离开这台 Mac。").font(.callout).foregroundStyle(.secondary)
-            privacyRow("发送给所选模型", "本次输入的文字、图片与选定的 PDF 页面。PDF 在本机转为图片，不运行本地 OCR。", "paperplane")
+            privacyRow("发送给所选模型", "本次输入的文字、图片与选定的 PDF 页面。若所选模型不支持图片，自动改用本机 Apple Vision 提取图片文字后再发送。", "paperplane")
             privacyRow("已有日程留在本机", "获得授权后，在本机检查时间冲突，不向模型发送日历标题。", "calendar")
             privacyRow("密钥保存在钥匙串", "配置文件和日志不包含 API Key。模型服务的保存政策由对应服务商决定。", "key")
             GroupBox("本机记录") {
@@ -57,6 +57,39 @@ struct AppSettingsView: View {
                         .onChange(of: model.preferences.keepDraft) { _, _ in model.persistPreferences(); model.persistDraft() }
                     Text("草稿只恢复最近 7 天内容；附件仅保留到本次应用退出。回执保留 30 天，未查明的操作继续保留。").font(.caption).foregroundStyle(.secondary)
                     Text("文件位于本机 Application Support/iCloudScheduler；不额外加密，系统磁盘保护由 macOS 管理。").font(.caption).foregroundStyle(.secondary)
+                }.padding(8)
+            }
+            GroupBox("最近上游响应诊断（仅本机）") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("仅保存最近 10 次模型请求的状态码、容错回退标记与脱敏后的原始返回摘要，不包含 API Key。").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("复制诊断") {
+                            let summary = model.diagnostics.map { entry in
+                                "[\(entry.timestamp.formatted())] \(entry.providerName)(\(entry.model)) HTTP=\(entry.httpStatus.map(String.init) ?? "-") events=\(entry.parsedEventCount) fallback=\(entry.usedFallbackParams) ocr=\(entry.usedLocalOCR) err=\(entry.errorMessage ?? "-")\n\(entry.rawResponseSnippet)"
+                            }.joined(separator: "\n---\n")
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(summary.isEmpty ? "暂无诊断记录" : summary, forType: .string)
+                        }.disabled(model.diagnostics.isEmpty)
+                        Button("清空") { model.clearDiagnostics() }.disabled(model.diagnostics.isEmpty)
+                    }.font(.caption)
+                    if model.diagnostics.isEmpty {
+                        Text("暂无诊断记录").font(.caption2).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.diagnostics) { entry in
+                            DisclosureGroup("\(entry.providerName) · \(entry.model) · HTTP \(entry.httpStatus.map(String.init) ?? "-") · \(entry.parsedEventCount) 项") {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("时间：\(entry.timestamp.formatted()) · 参数降级：\(entry.usedFallbackParams ? "是" : "否") · 本机识字：\(entry.usedLocalOCR ? "是" : "否")")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    if let err = entry.errorMessage, !err.isEmpty {
+                                        Text("错误：\(err)").font(.caption2).foregroundStyle(.orange).textSelection(.enabled)
+                                    }
+                                    if !entry.rawResponseSnippet.isEmpty {
+                                        Text(entry.rawResponseSnippet).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                                    }
+                                }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
+                            }.font(.caption)
+                        }
+                    }
                 }.padding(8)
             }
         }
@@ -116,13 +149,13 @@ struct ModelSettingsView: View {
             if model.selectedPreset == "qwen" { Text("此预设使用北京地域。请使用同地域 API Key，也可填写业务空间专属地址。").font(.caption2).foregroundStyle(.secondary) }
             HStack(spacing: 18) {
                 capability("文本日程", date: model.configDraft.textVerified)
-                capability("图片", date: model.configDraft.imageVerified)
-                Text("PDF：转图后识别").font(.caption2).foregroundStyle(.secondary)
+                capability("图片", date: model.configDraft.imageVerified, unverifiedHint: "未验证（将自动尝试或本机识字）")
+                Text("PDF：按页提取或识图").font(.caption2).foregroundStyle(.secondary)
             }.padding(11).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
             if !model.configMessage.isEmpty { Text(model.configMessage).font(.caption).textSelection(.enabled) }
             HStack {
                 Button("测试文本") { model.probe("text") }.disabled(model.testing || model.keyDraft.isEmpty)
-                Button("测试图片") { model.probe("image") }.disabled(model.testing || model.keyDraft.isEmpty)
+                Button("测试图片（可选）") { model.probe("image") }.disabled(model.testing || model.keyDraft.isEmpty)
                 if model.testing { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("保存并使用") { model.saveProvider() }.buttonStyle(.borderedProminent).disabled(model.testing || model.keyDraft.isEmpty || model.configDraft.model.isEmpty)
@@ -134,8 +167,8 @@ struct ModelSettingsView: View {
     private func configBinding(_ keyPath: WritableKeyPath<ProviderConfig, String>) -> Binding<String> {
         Binding(get: { model.configDraft[keyPath: keyPath] }, set: { model.configDraft[keyPath: keyPath] = $0; model.configChanged() })
     }
-    private func capability(_ name: String, date: Date?) -> some View {
-        Label(date == nil ? "\(name) · 未验证" : "\(name) · 已验证", systemImage: date == nil ? "circle.dotted" : "checkmark.circle.fill")
+    private func capability(_ name: String, date: Date?, unverifiedHint: String = "未验证") -> some View {
+        Label(date == nil ? "\(name) · \(unverifiedHint)" : "\(name) · 已验证", systemImage: date == nil ? "circle.dotted" : "checkmark.circle.fill")
             .font(.caption2).foregroundStyle(date == nil ? Color.secondary : .green)
             .help(date.map { "验证于 \($0.formatted())" } ?? "需要验证当前模型和密钥")
     }
@@ -160,11 +193,11 @@ struct CalendarSettingsView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Picker("默认日历", selection: $model.preferences.calendarID) { Text("请选择日历").tag(""); ForEach(model.calendars) { Text($0.displayName).tag($0.id) } }
                     if model.calendarAuthorized && model.calendars.isEmpty { Text("没有可写日历。请在系统设置中启用 iCloud 日历，或在日历 App 中建立日历。").font(.caption).foregroundStyle(.secondary) }
-                    Toggle("添加前确认", isOn: $model.preferences.confirmBeforeAdding)
+                    Toggle("添加前先确认草稿", isOn: $model.preferences.confirmBeforeAdding)
                         .onChange(of: model.preferences.confirmBeforeAdding) { _, _ in model.persistPreferences() }
                         .disabled(model.preferences.runInBackground)
-                    if model.preferences.runInBackground { Text("后台运行会直接添加，冲突或未完成时弹窗。").font(.caption2).foregroundStyle(.secondary) }
-                    Text("关闭后，信息完整的日程自动添加；缺失信息、冲突或失败会弹窗提示。").font(.caption2).foregroundStyle(.secondary)
+                    if model.preferences.runInBackground { Text("后台运行会直接添加，存在冲突或失败时弹窗。").font(.caption2).foregroundStyle(.secondary) }
+                    Text("关闭时，新增日程自动写入并展示轻量核对卡片，可一键改时间或撤销；改期和取消始终先确认。").font(.caption2).foregroundStyle(.secondary)
                     Toggle("添加前检查时间冲突", isOn: $model.preferences.checkConflicts)
                 }.padding(8)
             }

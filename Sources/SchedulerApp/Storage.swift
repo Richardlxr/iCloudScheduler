@@ -45,6 +45,25 @@ final class LocalStore {
         let url = directory.appendingPathComponent("draft.json")
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
     }
+    func loadDiagnostics() -> [DiagnosticEntry] {
+        let url = directory.appendingPathComponent("diagnostics.json")
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let entries = try? JSONDecoder().decode([DiagnosticEntry].self, from: data) else {
+            return []
+        }
+        return entries
+    }
+    func saveDiagnostic(_ entry: DiagnosticEntry) throws {
+        var entries = loadDiagnostics()
+        entries.insert(entry, at: 0)
+        if entries.count > 10 { entries = Array(entries.prefix(10)) }
+        try write(entries, name: "diagnostics.json")
+    }
+    func clearDiagnostics() throws {
+        let url = directory.appendingPathComponent("diagnostics.json")
+        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+    }
     private func write<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)
         let url = directory.appendingPathComponent(name)

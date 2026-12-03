@@ -2,6 +2,7 @@ import AppKit
 import PDFKit
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
 import SchedulerCore
 
 struct Attachment: Identifiable, @unchecked Sendable {
@@ -101,12 +102,12 @@ enum AttachmentProcessor {
                         let text = pageText(page)
                         if !text.isEmpty { pages.append("【附件：\(attachment.name) 第 \(index + 1) 页】\n" + text) }
                     }
-                    guard pages.joined().count >= 20 else {
-                        throw AppError("所选 PDF 页面没有可提取的文字。请改选页面，或在附件上切换为“按图片”发送。")
+                    if pages.joined().count >= 20 {
+                        result.text += "\n\n" + pages.joined(separator: "\n\n")
+                        guard result.text.count <= 20000 else { throw AppError("本次超过 2 万字，请减少附件或 PDF 页数。") }
+                        continue
                     }
-                    result.text += "\n\n" + pages.joined(separator: "\n\n")
-                    guard result.text.count <= 20000 else { throw AppError("本次超过 2 万字，请减少附件或 PDF 页数。") }
-                    continue
+                    // Selected pages have no usable text layer: automatically fall back to page rendering.
                 }
                 for index in (attachment.firstPage - 1)..<attachment.lastPage {
                     try Task.checkCancellation()
@@ -169,5 +170,26 @@ enum AttachmentProcessor {
         image.unlockFocus()
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { throw AppError("无法创建图片测试样本。") }
         return try jpeg(cgImage)
+    }
+
+    static func recognizeText(in images: [ImagePart]) -> String {
+        var blocks: [String] = []
+        for image in images {
+            guard let source = CGImageSourceCreateWithData(image.jpeg as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            try? handler.perform([request])
+            let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !lines.isEmpty {
+                blocks.append("【图片识别：\(image.label)】\n" + lines.joined(separator: "\n"))
+            }
+        }
+        return blocks.joined(separator: "\n\n")
     }
 }

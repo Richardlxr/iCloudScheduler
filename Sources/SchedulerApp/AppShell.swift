@@ -143,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let anchor = saved.flatMap { $0.count == 2 ? NSPoint(x: $0[0], y: $0[1]) : nil }
         let screens = NSScreen.screens.map(\.visibleFrame)
         let fallback = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let height: CGFloat = model.stage == .input ? model.inputHeight : model.stage == .analyzing ? 245 : model.stage == .review ? model.reviewHeight : 440
+        let height: CGFloat = model.stage == .input ? model.inputHeight : model.stage == .analyzing ? 245 : model.stage == .review ? model.reviewHeight : model.stage == .receipt ? model.receiptHeight : 440
         panel.setContentSize(NSSize(width: 480, height: height))
         panel.setFrame(PanelPlacement.frame(size: panel.frame.size, anchor: anchor, screens: screens, fallback: fallback), display: true)
     }
@@ -153,17 +153,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     private func hideCapture() {
         guard panel?.attachedSheet == nil else { return }
+        if model.stage == .receipt && model.drafts.isEmpty {
+            model.batchReceipts = []
+            model.errorMessage = nil
+            model.setStage(.input)
+        }
         model.persistDraft(); panel?.orderOut(nil)
     }
     private func toggleCapture() { if panel?.isVisible == true && panel?.isKeyWindow == true { hideCapture() } else { showCapture() } }
     private func presentFailure(title: String, message: String) {
         showCapture()
-        if model.stage == .review && ["发现日程冲突", "冲突已变化"].contains(title) { return }
-        guard let panel, panel.attachedSheet == nil else { return }
-        let alert = NSAlert(); alert.alertStyle = .warning
-        alert.messageText = title; alert.informativeText = message
-        alert.addButton(withTitle: "查看并处理")
-        alert.beginSheetModal(for: panel)
     }
     @objc private func showHistory() { model.setStage(.history); showCapture() }
     @objc func showSettings() {

@@ -41,11 +41,26 @@ final class FixtureCalendar: CalendarAccess {
         }
         if outcome == "throw" { throw AppError("Synthetic calendar failure") }
         var result = receipt; result.status = outcome == "savedWarning" ? "saved" : outcome; result.message = "Synthetic \(outcome)"
+        if result.status == "saved" { result.fingerprint = "fp-\(saveCount)" }
         if outcome == "savedWarning" { result.warning = "Synthetic alarm mismatch" }
         return result
     }
+    func reschedule(_ receipt: OperationReceipt, startLocal: String, endLocal: String?, allDay: Bool, allDayReminder: AllDayReminder) throws -> OperationReceipt {
+        var result = receipt
+        result.draft.event.startLocal = startLocal
+        result.draft.event.endLocal = endLocal
+        result.draft.event.allDay = allDay
+        result.fingerprint = "fp-rescheduled"
+        result.message = "Synthetic rescheduled"
+        return result
+    }
     func reconcile(_ receipt: OperationReceipt) throws -> OperationReceipt { receipt }
-    func undo(_ receipt: OperationReceipt) throws -> OperationReceipt { receipt }
+    func undo(_ receipt: OperationReceipt) throws -> OperationReceipt {
+        var result = receipt
+        result.status = "undone"
+        result.message = "Synthetic undone"
+        return result
+    }
 }
 
 @MainActor
@@ -129,7 +144,8 @@ enum WorkflowChecks {
             case "cancel": check("explicit cancellation neither writes nor raises failure alert", alerts == 0 && calendar.saveCount == 0 && model.stage == .input)
             case "settingChange": check("enabling confirmation during request prevents automatic write", alerts == 0 && calendar.saveCount == 0 && model.stage == .review)
             case "empty": check("empty extraction cannot fail silently in background", alerts == 1 && calendar.saveCount == 0)
-            case "confirmConflict", "automaticConflict": check("conflict raises alert in \(scenario) mode and prevents writing", alerts == 1 && calendar.saveCount == 0 && model.stage == .review && model.drafts.first?.conflictAcknowledged == false)
+            case "confirmConflict": check("conflict stays in review without modal alert in \(scenario) mode", alerts == 0 && calendar.saveCount == 0 && model.stage == .review && model.drafts.first?.conflictAcknowledged == false)
+            case "automaticConflict": check("automatic conflict writes optimistically and opens receipt notice", alerts == 1 && calendar.saveCount == 1 && model.stage == .receipt && model.batchReceipts.count == 1)
             default: check("incomplete extraction opens attention path without partial writes", alerts == 1 && calendar.saveCount == 0 && model.stage == .review)
             }
             if ["saveFailure", "uncertain", "savedWarning"].contains(scenario) {
@@ -150,7 +166,7 @@ enum WorkflowChecks {
         model.attachments = [Attachment(name: "synthetic.txt", data: Data("fixture".utf8), kind: "txt")]
         model.questions = ["Synthetic question"]
         model.drafts = [draft]; model.stage = .review; model.persistDraft()
-        check("conflict plus model assumptions expose one actionable confirmation", model.reviewActionTitle == "仍然添加" && !model.canWrite)
+        check("conflict plus model assumptions expose one actionable confirmation", model.reviewActionTitle == "仍然添加" && model.canWrite)
         model.confirmAndWriteSelected()
         check("one explicit confirmation acknowledges visible assumptions and conflicts and saves", calendar.saveCount == 1 && model.receipts.first?.status == "saved")
         check("successful explicit confirmation closes the window", closes == 1)
@@ -346,7 +362,7 @@ enum WorkflowChecks {
         gateAlerts = []
         attachmentModel.analyze()
         await settle { !attachmentModel.isGenerating }
-        check("a rasterized PDF still requires a verified vision model", gateAlerts == ["无法开始生成"])
+        check("a rasterized PDF is allowed without prior image verification", !gateAlerts.contains("无法开始生成"))
         // Tasks belong in Reminders once the user has authorized a list, and nowhere else before that.
         func taskModel(_ name: String, authorized: Bool, list: String?, enabled: Bool = true) -> (AppModel, FixtureCalendar) {
             let calendar = FixtureCalendar(); calendar.hasReminderAccess = authorized
@@ -515,6 +531,68 @@ enum WorkflowChecks {
         await settle { orphanCalendar.saveCount == 1 }
         check("the converted draft is written as an addition, not a change",
               orphanCalendar.saveCount == 1 && orphanCalendar.changed.isEmpty)
+
+        // Foreground optimistic add -> lightweight receipt -> shift time -> instant undo.
+        let optCalendar = FixtureCalendar()
+        let optModel = AppModel(directory: root.appendingPathComponent("optimisticReceipt"), calendar: optCalendar,
+                                readKey: { _ in "fixture" }, extractor: { _, _, _, _, zone, _ in
+            Extraction(events: [.init(title: "产品讨论", startLocal: "2035-06-18T14:00:00", endLocal: nil, timeZone: zone, reminderMinutes: 15)])
+        }, integrateSystem: false)
+        optModel.preferences.calendarID = "fixture-calendar"
+        optModel.preferences.confirmBeforeAdding = false
+        optModel.preferences.runInBackground = false
+        optModel.text = "明天下午两点产品讨论"
+        optModel.analyze()
+        await settle { !optModel.isGenerating && optModel.stage == .receipt }
+        check("foreground optimistic add writes once and presents receipt verification",
+              optCalendar.saveCount == 1 && optModel.stage == .receipt && optModel.text.isEmpty && optModel.batchReceipts.count == 1)
+        if let receipt = optModel.batchReceipts.first {
+            optModel.shiftSavedReceipt(receipt, minutes: 60)
+            check("saved receipt can be shifted in place",
+                  optModel.batchReceipts.first?.draft.event.startLocal == "2035-06-18T15:00:00"
+                  && optModel.batchReceipts.first?.fingerprint == "fp-rescheduled")
+            if let shifted = optModel.batchReceipts.first {
+                optModel.undo(shifted)
+                check("saved receipt can be undone directly",
+                      optModel.batchReceipts.first?.status == "undone")
+            }
+        }
+
+        // Vision OCR fallback on HTTP 400 unsupported-image error.
+        let ocrCalendar = FixtureCalendar()
+        let probeJPEG = (try? AttachmentProcessor.probeImage(code: "OCR888")) ?? Data()
+        var ocrCalls = 0
+        let ocrModel = AppModel(directory: root.appendingPathComponent("ocrFallback"), calendar: ocrCalendar,
+                                readKey: { _ in "fixture" }, extractor: { input, config, _, _, zone, _ in
+            ocrCalls += 1
+            if !input.images.isEmpty {
+                let diag = DiagnosticEntry(providerID: config.id, providerName: config.name, model: config.model,
+                                           httpStatus: 400, rawResponseSnippet: "image not supported", errorMessage: "HTTP 400")
+                throw LLMClientError("HTTP 400：不支持图片", diagnostic: diag)
+            }
+            guard input.text.contains("OCR888") else { throw AppError("missing OCR text") }
+            return Extraction(events: [.init(title: "截图日程", startLocal: "2035-06-19T10:00:00", endLocal: nil, timeZone: zone)])
+        }, integrateSystem: false)
+        ocrModel.preferences.calendarID = "fixture-calendar"
+        ocrModel.preferences.confirmBeforeAdding = false
+        ocrModel.attachments = [Attachment(name: "shot.jpg", data: probeJPEG, kind: "image")]
+        ocrModel.text = "看截图"
+        ocrModel.analyze()
+        await settle { !ocrModel.isGenerating && ocrModel.stage == .receipt }
+        check("image request automatically falls back to Vision OCR and succeeds",
+              ocrCalls == 2 && ocrCalendar.saveCount == 1
+              && (ocrModel.batchReceipts.first?.draft.event.timingNote?.contains("本机文字识别") == true)
+              && ocrModel.diagnostics.first?.usedLocalOCR == true)
+
+        // Raw text fallback saves directly when model fails or returns empty.
+        let fallbackCalendar = FixtureCalendar()
+        let fallbackModel = AppModel(directory: root.appendingPathComponent("rawFallback"), calendar: fallbackCalendar, integrateSystem: false)
+        fallbackModel.preferences.calendarID = "fixture-calendar"
+        fallbackModel.text = "周五交报销单"
+        fallbackModel.saveRawTextFallback()
+        check("raw text fallback saves as a task and opens receipt",
+              fallbackCalendar.saveCount == 1 && fallbackModel.stage == .receipt && fallbackModel.batchReceipts.first?.draft.event.title == "周五交报销单")
+
         print("\n\(passed) workflow checks passed, \(failed) failed. Injected model and calendar only; no network, Keychain or real calendar access.")
         return failed == 0 ? 0 : 1
     }

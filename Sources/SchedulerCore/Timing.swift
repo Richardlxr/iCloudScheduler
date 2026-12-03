@@ -216,7 +216,7 @@ public enum Timing {
 
     static let weekdayNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 
-    static func describe(_ date: Date, calendar: Calendar) -> String {
+    public static func describe(_ date: Date, calendar: Calendar) -> String {
         let parts = calendar.dateComponents([.month, .day, .hour, .minute, .weekday], from: date)
         let weekday = weekdayNames[max(0, min(6, (parts.weekday ?? 1) - 1))]
         return String(format: "%d月%d日 %@ %02d:%02d", parts.month ?? 1, parts.day ?? 1, weekday, parts.hour ?? 0, parts.minute ?? 0)
@@ -280,29 +280,91 @@ public struct LunarDate: Sendable, Equatable {
     }
 }
 
-/// Turns the model's relative timeframe, lunar date and deadline flag into concrete values.
+/// Turns the model's relative timeframe, lunar date and deadline flag into concrete values,
+/// and repairs common formatting or incomplete-field issues locally so additions rarely stall.
 public enum TimingResolver {
-    // A resolved slot only answers "when"; provenance and contradiction gaps must keep blocking.
+    // A resolved slot only answers "when"; provenance and contradiction gaps remain visible in review notes.
     private static let timeWords = ["时间", "时刻", "日期", "几点", "什么时候", "时候", "date", "time"]
     private static let keepWords = ["来源", "出处", "截图", "图片", "附件", "原文", "矛盾", "星期", "周几", "冲突", "无法辨认", "看不清"]
 
-    /// True when a resolved slot fully answers this gap, so the draft no longer needs to block on it.
+    /// True when a resolved slot fully answers this gap, so the draft no longer needs to display it.
     private static func answeredByResolution(_ entry: String) -> Bool {
         guard !keepWords.contains(where: { entry.localizedCaseInsensitiveContains($0) }) else { return false }
         return timeWords.contains { entry.localizedCaseInsensitiveContains($0) }
     }
 
-    public static func apply(to extraction: Extraction, now: Date, fallbackTimeZone: String) -> Extraction {
+    public static func apply(to extraction: Extraction, now: Date, fallbackTimeZone: String,
+                             defaultReminder: Int? = nil, fallbackTitleSource: String? = nil) -> Extraction {
         var result = extraction
-        result.events = extraction.events.map { apply(to: $0, now: now, fallbackTimeZone: fallbackTimeZone) }
+        result.events = extraction.events.map {
+            apply(to: $0, now: now, fallbackTimeZone: fallbackTimeZone,
+                  defaultReminder: defaultReminder, fallbackTitleSource: fallbackTitleSource)
+        }
         return result
     }
 
-    public static func apply(to event: ExtractedEvent, now: Date, fallbackTimeZone: String) -> ExtractedEvent {
+    public static func apply(to event: ExtractedEvent, now: Date, fallbackTimeZone: String,
+                             defaultReminder: Int? = nil, fallbackTitleSource: String? = nil) -> ExtractedEvent {
         var event = event
-        if TimeZone(identifier: event.timeZone) == nil { event.timeZone = fallbackTimeZone }
+        let validFallbackZone = TimeZone(identifier: fallbackTimeZone) != nil ? fallbackTimeZone : TimeZone.current.identifier
+        if TimeZone(identifier: event.timeZone) == nil { event.timeZone = validFallbackZone }
         let zone = event.timeZone
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone) ?? .current
         var notes: [String] = []
+
+        if event.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let src = (fallbackTitleSource ?? event.source).trimmingCharacters(in: .whitespacesAndNewlines)
+            event.title = src.isEmpty ? "日程提醒" : String(src.prefix(24))
+        }
+
+        // Normalize targetStartLocal for update/cancel matching.
+        if let rawTarget = event.targetStartLocal,
+           let normTarget = Temporal.normalize(rawTarget, targetTimeZone: zone, allDay: true) {
+            event.targetStartLocal = normTarget.value
+        }
+
+        // Normalize explicit startLocal when provided.
+        if let rawStart = event.startLocal {
+            if let norm = Temporal.normalize(rawStart, targetTimeZone: zone, allDay: event.allDay) {
+                if let dstNote = norm.note { notes.append(dstNote) }
+                if norm.allDay {
+                    if !event.allDay {
+                        if let part = DayPart(rawValue: event.dayPart ?? ""),
+                           let timed = Temporal.normalize("\(norm.value)T\(String(format: "%02d", part.hour)):00:00", targetTimeZone: zone, allDay: false) {
+                            event.startLocal = timed.value
+                            event.endLocal = nil
+                            event.allDay = false
+                            notes.append("原文只写了日期和\(part.label)：已安排在 \(part.hour):00 提醒，可直接修改。")
+                        } else if event.isDeadline == true,
+                                  let timed = Temporal.normalize("\(norm.value)T18:00:00", targetTimeZone: zone, allDay: false) {
+                            event.startLocal = timed.value
+                            event.endLocal = nil
+                            event.allDay = false
+                            notes.append("原文只写了日期且为截止时间，已安排在当天 18:00。")
+                        } else if event.isTask,
+                                  let timed = Temporal.normalize("\(norm.value)T09:00:00", targetTimeZone: zone, allDay: false) {
+                            event.startLocal = timed.value
+                            event.endLocal = nil
+                            event.allDay = false
+                            notes.append("原文只写了日期，已安排在当天 09:00 提醒。")
+                        } else {
+                            event.startLocal = norm.value
+                            event.allDay = true
+                        }
+                    } else {
+                        event.startLocal = norm.value
+                    }
+                } else {
+                    event.startLocal = norm.value
+                    event.allDay = false
+                }
+            } else if event.intent == .add {
+                event.startLocal = nil
+            }
+        }
+
+        // Convert Chinese lunar dates locally.
         if let lunar = LunarDate(event.lunarDate), event.startLocal == nil {
             if let day = try? lunar.gregorianDay(onOrAfter: now, timeZone: zone) {
                 let window = DueWindow(day: nil, part: DayPart(rawValue: event.dayPart ?? ""))
@@ -312,8 +374,6 @@ public enum TimingResolver {
                     event.endLocal = nil; event.allDay = false
                 } else {
                     // A lunar date on its own is a date, not an instant: keep it as a whole day.
-                    var calendar = Calendar(identifier: .gregorian)
-                    calendar.timeZone = TimeZone(identifier: zone) ?? .current
                     event.startLocal = Temporal.format(day, timeZone: zone, allDay: true)
                     event.endLocal = Temporal.format(calendar.date(byAdding: .day, value: 1, to: day) ?? day, timeZone: zone, allDay: true)
                     event.allDay = true
@@ -324,6 +384,8 @@ public enum TimingResolver {
             }
         }
         event.lunarDate = nil
+
+        // Resolve relative timeframe phrases locally.
         if let window = DueWindow(day: event.dueDay, part: event.dayPart), event.startLocal == nil, !event.allDay,
            let resolved = try? window.resolve(now: now, timeZone: zone) {
             event.startLocal = resolved.startLocal
@@ -331,18 +393,83 @@ public enum TimingResolver {
             notes.append(resolved.note)
         }
         event.dueDay = nil; event.dayPart = nil
-        if event.startLocal != nil {
-            // A deadline is the moment work is due, so the alarms belong ahead of it.
+
+        // Repair all-day or endLocal anomalies locally for additions (and valid dates).
+        if event.allDay, let startStr = event.startLocal,
+           let startDate = try? Temporal.parse(startStr, timeZone: zone, allDay: true) {
+            let normEnd = event.endLocal.flatMap { Temporal.normalize($0, targetTimeZone: zone, allDay: true)?.value }
+            let endDate = normEnd.flatMap { try? Temporal.parse($0, timeZone: zone, allDay: true) }
+            if let normEnd, let endDate, endDate > startDate, endDate.timeIntervalSince(startDate) <= 366 * 86400 {
+                event.endLocal = normEnd
+            } else {
+                event.endLocal = Temporal.format(calendar.date(byAdding: .day, value: 1, to: startDate) ?? startDate, timeZone: zone, allDay: true)
+            }
+        } else if !event.allDay, let startStr = event.startLocal,
+                  let startDate = try? Temporal.parse(startStr, timeZone: zone, allDay: false),
+                  let rawEnd = event.endLocal {
+            let normEnd = Temporal.normalize(rawEnd, targetTimeZone: zone, allDay: false)
+            let endDate = normEnd.flatMap { !$0.allDay ? (try? Temporal.parse($0.value, timeZone: zone, allDay: false)) : nil }
+            if let normEnd, let endDate, endDate > startDate, endDate.timeIntervalSince(startDate) <= 366 * 86400 {
+                event.endLocal = normEnd.value
+            } else if event.intent == .add {
+                event.endLocal = nil
+                notes.append("结束时间不合理，已按时间点提醒保存。")
+            }
+        }
+
+        // Ultimate fallback for additions with no resolved time at all: pick the nearest ASAP slot locally.
+        if event.intent == .add && event.startLocal == nil {
+            if let resolved = try? DueWindow(day: .asap).resolve(now: now, timeZone: zone),
+               let parsed = try? Temporal.parse(resolved.startLocal, timeZone: zone, allDay: false) {
+                event.allDay = false
+                event.endLocal = nil
+                event.startLocal = resolved.startLocal
+                event.reminderMinutes = event.reminderMinutes ?? 0
+                notes.append("原文未明确具体时间：已暂定在 \(Timing.describe(parsed, calendar: calendar)) 提醒，可直接修改或撤销。")
+            }
+        }
+
+        // Deadlines, point reminders, and past-reminder auto-downgrade.
+        if let startStr = event.startLocal {
             if event.isDeadline == true, !event.allDay {
-                let lead = leadTimes(before: event.startLocal, timeZone: zone, now: now)
+                let lead = leadTimes(before: startStr, timeZone: zone, now: now)
                 event.reminderMinutes = lead.first
                 event.extraReminderMinutes = Array(lead.dropFirst())
                 notes.append("这是截止时间：" + lead.reversed().map { describe(minutes: $0) }.joined(separator: "、") + "各提醒一次。")
-            } else if event.isPointReminder {
+            } else if event.isPointReminder && event.isTask {
                 event.reminderMinutes = event.reminderMinutes ?? 0
+            } else if event.reminderMinutes == nil, let defaultReminder, defaultReminder >= 0, event.intent == .add, event.source == "手动补充" {
+                event.reminderMinutes = min(10080, defaultReminder)
             }
+
+            if !event.allDay, let startDate = try? Temporal.parse(startStr, timeZone: zone, allDay: false), startDate >= now {
+                if let extras = event.extraReminderMinutes, !extras.isEmpty {
+                    event.extraReminderMinutes = extras.filter { startDate.addingTimeInterval(Double(-$0 * 60)) >= now }
+                }
+                if let primary = event.reminderMinutes, primary > 0,
+                   startDate.addingTimeInterval(Double(-primary * 60)) < now {
+                    event.reminderMinutes = 0
+                    notes.append("原提前提醒时刻已过，已自动改为开始时提醒。")
+                }
+            }
+
             event.missing = event.missing.filter { !answeredByResolution($0) }
         }
+
+        // Normalize repeatUntil and drop broken recurrence rules on additions instead of blocking.
+        if let rawUntil = event.repeatUntil,
+           let normUntil = Temporal.normalize(rawUntil, targetTimeZone: zone, allDay: true) {
+            event.repeatUntil = normUntil.value
+        }
+        if event.intent == .add, let recurrence = event.recurrence,
+           !recurrence.errors(start: event.startLocal, timeZone: zone).isEmpty {
+            event.repeatRule = nil
+            event.repeatDays = nil
+            event.repeatUntil = nil
+            event.repeatCount = nil
+            notes.append("重复规则信息不完整，已先按单次日程保存。")
+        }
+
         event.extraReminderMinutes = event.extraReminderMinutes.map { minutes in
             Array(Set(minutes.filter { (0...10080).contains($0) && $0 != event.reminderMinutes })).sorted().prefix(4).map { $0 }
         }

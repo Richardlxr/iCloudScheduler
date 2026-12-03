@@ -19,7 +19,14 @@ struct CaptureView: View {
             if CommandLine.arguments.contains("--review-fixture") || Bundle.main.bundleIdentifier == "dev.icloudscheduler.update-test" {
                 Text("隔离测试 · 不会写入真实日历").font(.headline).foregroundStyle(.orange).padding(10)
             }
-            if let message = model.errorMessage { Notice(message: message, dismiss: { model.errorMessage = nil }).padding(.horizontal, 16).padding(.bottom, 8) }
+            if let message = model.errorMessage {
+                let allowRawFallback = model.stage == .input && !model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.writing && !model.isGenerating
+                Notice(message: message,
+                       actionTitle: allowRawFallback ? "按原文记为待办" : nil,
+                       action: allowRawFallback ? { model.saveRawTextFallback() } : nil,
+                       dismiss: { model.errorMessage = nil })
+                    .padding(.horizontal, 16).padding(.bottom, 8)
+            }
             switch model.stage {
             case .input: input
             case .analyzing: progress
@@ -42,12 +49,26 @@ struct CaptureView: View {
         }
     }
     private var title: String {
-        switch model.stage { case .input: "新建日程"; case .analyzing: "识别日程"; case .review: "确认日程"; case .receipt: "添加结果"; case .history: "近期记录" }
+        switch model.stage {
+        case .input: return "新建日程"
+        case .analyzing: return "识别日程"
+        case .review: return "确认日程"
+        case .receipt:
+            let clean = !model.batchReceipts.isEmpty && model.batchReceipts.allSatisfy { $0.status == "saved" && $0.warning == nil }
+            return clean ? "已添加 · 请核对" : "添加结果"
+        case .history: return "近期记录"
+        }
     }
     private var header: some View {
         HStack(spacing: 9) {
             if model.stage == .review || model.stage == .history || model.stage == .receipt {
-                Button { model.setStage(.input) } label: { Image(systemName: "arrow.left") }.buttonStyle(ToolbarIconStyle()).help("返回输入").accessibilityLabel("返回输入").disabled(model.isGenerating)
+                Button {
+                    if model.stage == .receipt && model.drafts.isEmpty {
+                        model.batchReceipts = []
+                        model.errorMessage = nil
+                    }
+                    model.setStage(.input)
+                } label: { Image(systemName: "arrow.left") }.buttonStyle(ToolbarIconStyle()).help("返回输入").accessibilityLabel("返回输入").disabled(model.isGenerating)
             } else { Image(systemName: "calendar.badge.plus").font(.system(size: 15, weight: .medium)).foregroundStyle(Color.accentColor)
                 .frame(width: 30, height: 30).background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 9)) }
             Text(title).font(.system(size: 14, weight: .semibold))
@@ -55,7 +76,10 @@ struct CaptureView: View {
             Spacer()
             Button { model.setStage(.history) } label: { Image(systemName: "clock.arrow.circlepath") }.buttonStyle(ToolbarIconStyle()).help("近期记录").accessibilityLabel("近期记录").disabled(model.isGenerating)
             Button { model.showSettings?() } label: { Image(systemName: "slider.horizontal.3") }.buttonStyle(ToolbarIconStyle()).help("设置 ⌘,").accessibilityLabel("设置")
-            Button { model.persistDraft(); model.hidePanel?() } label: { Image(systemName: "xmark") }.buttonStyle(ToolbarIconStyle()).help("收起 Esc").accessibilityLabel("收起窗口")
+            Button {
+                if model.stage == .receipt && model.drafts.isEmpty { model.dismissCompletedReceipt() }
+                else { model.persistDraft(); model.hidePanel?() }
+            } label: { Image(systemName: "xmark") }.buttonStyle(ToolbarIconStyle()).help("收起 Esc").accessibilityLabel("收起窗口")
         }.padding(.horizontal, 16).padding(.vertical, 12)
     }
     private var input: some View {
@@ -181,7 +205,7 @@ struct AttachmentCard: View {
                     .onChange(of: attachment.sendAsText) { _, _ in changed() }
             }
             if attachment.requiresVision && !visionReady {
-                Text("需要先在模型设置中通过“测试图片”，才能发送图片页。").font(.caption2).foregroundStyle(.orange)
+                Text("若当前模型不支持读图，将自动改用本机文字识别。").font(.caption2).foregroundStyle(.secondary)
             }
         }.padding(11).appCard(radius: 10)
     }
@@ -202,12 +226,22 @@ struct AttachmentCard: View {
 
 struct Notice: View {
     let message: String
+    var actionTitle: String?
+    var action: (() -> Void)?
     var dismiss: (() -> Void)?
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
-            Text(message).font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            if let dismiss { Button(action: dismiss) { Image(systemName: "xmark") }.buttonStyle(.plain) }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                Text(message).font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                if let dismiss { Button(action: dismiss) { Image(systemName: "xmark") }.buttonStyle(.plain) }
+            }
+            if let actionTitle, let action {
+                HStack {
+                    Spacer()
+                    Button(actionTitle, action: action).buttonStyle(SuggestionStyle())
+                }
+            }
         }.padding(12).background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
     }
 }
