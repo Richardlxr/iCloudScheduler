@@ -15,9 +15,9 @@
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/Richardlxr/iCloudScheduler/releases/latest) 下载 `iCloudScheduler-0.6.0-macos-universal.dmg`，打开后将 `iCloudScheduler.app` 拖到 `Applications`。也提供 ZIP 压缩包。需要 **macOS 14+，Apple Silicon（M 系列芯片）或 Intel Mac**。
+前往 [GitHub Releases](https://github.com/Richardlxr/iCloudScheduler/releases/latest) 下载 `iCloudScheduler-0.7.0-macos-universal.dmg`，打开后将 `iCloudScheduler.app` 拖到 `Applications`。也提供 ZIP 压缩包。需要 **macOS 14+，Apple Silicon（M 系列芯片）或 Intel Mac**。
 
-当前下载包使用 ad-hoc 签名，尚未通过 Apple Developer ID 签名与公证，macOS 可能阻止首次打开；更新后可能需要重新授权日历和钥匙串。也可按下面的步骤从源码构建；一个 Universal 安装包同时包含 arm64 与 x86_64 两种架构。
+自 0.7.0 起，应用与下载包使用 Apple Developer ID 签名，后续版本更新会保留日历、提醒事项和钥匙串授权；从 0.6.0 及更早版本升级时，macOS 会最后再请求一次授权。若首次通过浏览器手动下载未经公证的 DMG 打开时系统提示确认，可在“系统设置 → 隐私与安全性”放行；应用内 Sparkle 更新可直接安装。也可按下面的步骤从源码构建；一个 Universal 安装包同时包含 arm64 与 x86_64 两种架构。
 
 ## 构建与运行
 
@@ -28,7 +28,7 @@
 open dist/iCloudScheduler.app
 ```
 
-脚本生成 `dist/iCloudScheduler.app` 并进行本机 ad-hoc 签名。首次构建会下载锁定版本的 Sparkle 2.9.6；后续复用 SwiftPM 缓存。
+脚本生成 `dist/iCloudScheduler.app` 并进行本机 ad-hoc 签名；ad-hoc 构建每次替换后都可能重新请求权限。有 Apple 开发者证书时可设置 `SIGNING_IDENTITY`（例如 `Apple Development: …`）固定签名身份，详见 [更新维护说明](docs/updating.md)。首次构建会下载锁定版本的 Sparkle 2.9.6；后续复用 SwiftPM 缓存。
 
 ## 应用内更新
 
@@ -80,7 +80,7 @@ codesign --force --sign - "$checks_binary"
 
 已实现输入、设置、模型请求、日程编辑、指定日历写入、重复规则、待办写入提醒事项、改期与取消已有日程、冲突提示、操作记录、恢复核对和有条件撤销。自动找空档、DOCX/ICS、上游原生 PDF 上传和流式响应尚未实现。模型失败不自动重试，日历保存成功不代表其他设备已经完成同步。
 
-自动化验收使用合成模型和日历，共 294 项离线检查通过；这些检查不代表六家真实推理、跨设备同步或系统提醒已全部验收。详见 [开发与验证说明](docs/development.md)、[v0.3.0 发布核验](docs/research/release-v0.3.0-validation.md)及 [v0.2.0 更新流程核验](docs/research/release-v0.2.0-validation.md)。
+自动化验收使用合成模型和日历，共 307 项离线检查通过；这些检查不代表六家真实推理、跨设备同步或系统提醒已全部验收。详见 [开发与验证说明](docs/development.md)、[v0.3.0 发布核验](docs/research/release-v0.3.0-validation.md)及 [v0.2.0 更新流程核验](docs/research/release-v0.2.0-validation.md)。
 
 窗口记忆、可选提交快捷键、后台处理和自定义全天提醒的后续验证见 [后台流程验收记录](docs/research/background-validation.md)。输入框、附件读取与短期提醒换算的验证见 [输入与时限验收记录](docs/research/capture-and-timing-validation.md)；时段、截止、农历、重复与提醒事项的验证见 [提醒场景验收记录](docs/research/reminder-scenarios-validation.md)；改期与取消的验证见 [改期与取消验收记录](docs/research/change-and-cancel-validation.md)。
 

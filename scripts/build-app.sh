@@ -35,9 +35,13 @@ if [[ "${SIGNING_IDENTITY:--}" == "-" ]]; then
 else
   framework="$application_path/Contents/Frameworks/Sparkle.framework/Versions/B"
   for nested in "$framework/XPCServices/Downloader.xpc" "$framework/XPCServices/Installer.xpc" "$framework/Autoupdate" "$framework/Updater.app" "$application_path/Contents/Frameworks/Sparkle.framework"; do
-    codesign --force --sign "$SIGNING_IDENTITY" --options runtime --preserve-metadata=entitlements "$nested"
+    codesign --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp --preserve-metadata=entitlements "$nested"
   done
 fi
-codesign --force --sign "${SIGNING_IDENTITY:--}" --options runtime --entitlements "$app_entitlements" "$application_path"
+# Notarization requires a secure timestamp; ad-hoc signatures cannot carry one.
+xattr -cr "$application_path"
+timestamp_flag=(--timestamp)
+[[ "${SIGNING_IDENTITY:--}" == "-" ]] && timestamp_flag=(--timestamp=none)
+codesign --force --sign "${SIGNING_IDENTITY:--}" --options runtime "${timestamp_flag[@]}" --entitlements "$app_entitlements" "$application_path"
 codesign --verify --deep --strict "$application_path"
 echo "$application_path"
