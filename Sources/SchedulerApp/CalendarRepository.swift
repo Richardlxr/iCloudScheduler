@@ -146,12 +146,33 @@ final class CalendarRepository: CalendarAccess {
                              calendarID: event.calendar.calendarIdentifier, partOfSeries: event.hasRecurrenceRules)
     }
     /// Applies normalized EventKit timing. All-day events in EventKit are floating (timeZone = nil)
-    /// and use an inclusive end day; setting a non-nil timeZone after isAllDay would reset isAllDay to false.
+    /// and normalized against `TimeZone.current`, so calendar day components are mapped into local time.
     static func applyTime(interval: DateInterval, allDay: Bool, timeZone: String, to event: EKEvent) {
-        event.timeZone = allDay ? nil : TimeZone(identifier: timeZone)
-        event.isAllDay = allDay
-        event.startDate = interval.start
-        event.endDate = allDay ? max(interval.start, interval.end.addingTimeInterval(-1)) : interval.end
+        if allDay {
+            let sourceZone = TimeZone(identifier: timeZone) ?? .current
+            var sourceCalendar = Calendar(identifier: .gregorian)
+            sourceCalendar.timeZone = sourceZone
+            let startParts = sourceCalendar.dateComponents([.year, .month, .day], from: interval.start)
+            let inclusiveEnd = max(interval.start, interval.end.addingTimeInterval(-1))
+            let endParts = sourceCalendar.dateComponents([.year, .month, .day], from: inclusiveEnd)
+            var localCalendar = Calendar(identifier: .gregorian)
+            localCalendar.timeZone = .current
+            let localStart = localCalendar.date(from: DateComponents(
+                year: startParts.year, month: startParts.month, day: startParts.day, hour: 0, minute: 0, second: 0
+            )) ?? interval.start
+            let localEnd = localCalendar.date(from: DateComponents(
+                year: endParts.year, month: endParts.month, day: endParts.day, hour: 23, minute: 59, second: 59
+            )) ?? inclusiveEnd
+            event.timeZone = nil
+            event.isAllDay = true
+            event.startDate = localStart
+            event.endDate = max(localStart, localEnd)
+        } else {
+            event.timeZone = TimeZone(identifier: timeZone)
+            event.isAllDay = false
+            event.startDate = interval.start
+            event.endDate = interval.end
+        }
     }
     /// Moves an existing event. Only the time and place change; reminders and everything else stay.
     private func applyUpdate(_ receipt: OperationReceipt) throws -> OperationReceipt {
