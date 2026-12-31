@@ -11,14 +11,14 @@
 - 更新源固定为 `https://github.com/Richardlxr/iCloudScheduler/releases/latest/download/appcast.xml`。发布时必须包含名为 `appcast.xml` 的签名附件，且与 DMG 同属一个 release。
 - feed 只引用同仓库不可复用的版本 tag 中的 Universal DMG。发布后的包或清单不可手工修改；任何修改必须重新签名。
 - ad-hoc 构建为加载官方已签名 Sparkle 框架，单独使用 `iCloudScheduler-adhoc.entitlements` 放开 Library Validation。指定 `SIGNING_IDENTITY` 时使用原权限文件、按内部工具到框架到主应用顺序签名。Sparkle 更新签名不能替代 Apple Developer ID、公证和系统权限。
-- 自 0.6.1 起，应用与 DMG 使用团队 `9S948B2LF8` 的 Developer ID Application 签名，并经 Apple 公证、装订票据。后续版本必须继续使用同一团队签名，否则日历、提醒事项和钥匙串授权会再次失效。
+- 自 0.7.0 起，公开发布的应用与 DMG 使用团队 `9S948B2LF8` 的 Developer ID Application 签名。更新时保持团队和 Bundle ID 不变。公证和票据装订需要单独核验，0.8.0 使用 Developer ID 签名，未进行 Apple 公证。
 
 ## 发布步骤
 
 1. 提升 `Resources/Info.plist` 的展示版本和**严格递增**的 `CFBundleVersion`，创建 `docs/releases/v版本.md`。公共更新只发布稳定版本、Universal 架构。
 2. `SIGNING_IDENTITY='Developer ID Application: <name> (9S948B2LF8)' ./scripts/build-app.sh release`，运行核心、原生与 workflow 检查。检查失败不发布。
 3. `./scripts/package-release.sh` 先公证并装订应用，再生成 ZIP 与 DMG，随后为 DMG 签名、公证、装订，最后写 SHA256SUMS。公证被拒时脚本打印 Apple 日志并中止。装订会改变 DMG 内容，所以 Sparkle 签名必须在这一步之后。
-4. `python3 scripts/generate-update-feed.py` 从钥匙串读取签名能力，验证公钥匹配，签名 DMG 和 `dist/appcast.xml` 并验证两者。私钥不会导出。
+4. `uv run --no-project --python 3.14 scripts/generate-update-feed.py` 调用 Sparkle 工具核对公钥、签名 DMG 和 `dist/appcast.xml`，随后验证两者。私钥不会导出。
 5. 创建 Git tag 和**草稿** GitHub Release，一次上传 DMG、ZIP、SHA256SUMS、appcast.xml；核对附件存在且大小/哈希正确后，再公开为 latest。避免让自动更新用户看到尚未上传完的清单。
 6. 使用上一版在隔离目录检查真实下载、签名、替换和重启；验证 latest/download/appcast.xml 已指向新 release。不要为测试发布虚假的超高版本或把测试 feed 放进正式包。
 
