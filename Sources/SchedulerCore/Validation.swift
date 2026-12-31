@@ -8,6 +8,7 @@ public enum Temporal {
             throw AppError(allDay ? "全天日期须使用 YYYY-MM-DD。" : "时间须使用 YYYY-MM-DDTHH:mm:ss。")
         }
         let parts = value.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        guard parts.count == (allDay ? 3 : 6) else { throw AppError("日期或时间无效。") }
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = zone
         var components = DateComponents(timeZone: zone, year: parts[0], month: parts[1], day: parts[2])
         components.hour = allDay ? 12 : parts[3]
@@ -163,7 +164,9 @@ public enum DraftValidator {
     public static func canAddAutomatically(_ drafts: [Draft], questions: [String], now: Date = Date(), allowConflicts: Bool = true) -> Bool {
         // Changing or removing an existing event is never done unattended, however complete it looks.
         !drafts.isEmpty && drafts.allSatisfy {
-            !$0.intent.touchesExistingEvent && $0.selected && errors($0, now: now).isEmpty && (allowConflicts || $0.conflicts.isEmpty)
+            !$0.intent.touchesExistingEvent && $0.selected && $0.duplicateReason == nil && $0.event.timeConcern == nil
+                && errors($0, now: now).isEmpty && (allowConflicts || $0.conflicts.isEmpty)
+                && ((try? Temporal.interval($0.event).end) ?? .distantPast) > now
         }
     }
     // Explicit UI confirmation acknowledges visible warnings, but never bypasses structural errors.
@@ -173,6 +176,8 @@ public enum DraftValidator {
     }
     public static func reviewNotes(_ draft: Draft, now: Date = Date()) -> [String] {
         var notes: [String] = []
+        if let duplicateReason = draft.duplicateReason { notes.append(duplicateReason) }
+        if let concern = draft.event.timeConcern { notes.append(concern) }
         // A locally resolved timeframe is a product default: visible for review, never a model assumption.
         if let timing = draft.event.timingNote, !timing.isEmpty { notes.append(timing) }
         notes += draft.event.assumptions
@@ -223,7 +228,10 @@ public enum DraftValidator {
         if draft.intent.touchesExistingEvent { return errors + changeErrors(draft, now: now) }
         if requireCalendar && draft.calendarID.isEmpty { errors.append("请选择目标日历。") }
         if event.allReminderMinutes.contains(where: { !(0...10080).contains($0) }) { errors.append("提醒应在开始前 0–10080 分钟之间。") }
-        if (event.extraReminderMinutes ?? []).count > 4 { errors.append("一条日程最多设置 5 个提醒。") }
+        if (event.extraReminderMinutes ?? []).count > 4 || event.allReminderMinutes.count + (event.remindAtLocal == nil ? 0 : 1) > 5 {
+            errors.append("一条日程最多设置 5 个提醒。")
+        }
+        errors += event.independentTimeErrors
         do {
             _ = try Temporal.interval(event)
             if let recurrence = event.recurrence {
@@ -245,11 +253,11 @@ public enum ExtractionDecoder {
         let rawEvents: [[String: Any]]
         var questions: [String] = []
 
-        if let array = json as? [[String: Any]] {
-            rawEvents = array
+        if let array = json as? [Any] {
+            rawEvents = array.compactMap { $0 as? [String: Any] }
         } else if let root = json as? [String: Any] {
-            if let list = (root["events"] ?? root["items"] ?? root["schedules"] ?? root["calendar_events"] ?? root["data"]) as? [[String: Any]] {
-                rawEvents = list
+            if let list = (root["events"] ?? root["items"] ?? root["schedules"] ?? root["calendar_events"] ?? root["data"]) as? [Any] {
+                rawEvents = list.compactMap { $0 as? [String: Any] }
             } else if hasEventLikeKeys(root) {
                 rawEvents = [root]
             } else {
@@ -262,8 +270,9 @@ public enum ExtractionDecoder {
             throw AppError("模型返回内容无法解析为日程，请重试或换个模型。")
         }
 
-        let truncated = rawEvents.count > 20
-        var events = rawEvents.prefix(20).map { decodeEvent($0, fallbackTimeZone: fallbackTimeZone, defaultReminder: defaultReminder) }
+        let meaningful = rawEvents.filter(hasEventLikeKeys)
+        let truncated = meaningful.count > 20
+        var events = meaningful.prefix(20).map { decodeEvent($0, fallbackTimeZone: fallbackTimeZone, defaultReminder: defaultReminder) }
         if truncated, !events.isEmpty {
             events[0].assumptions.append("原文包含超过 20 项，仅保留前 20 项。")
         }
@@ -271,8 +280,13 @@ public enum ExtractionDecoder {
     }
 
     private static func hasEventLikeKeys(_ dict: [String: Any]) -> Bool {
-        let keys = ["title", "startLocal", "start", "startTime", "start_local", "dueDay", "due_day", "dayPart", "day_part", "lunarDate", "lunar_date"]
-        return keys.contains { dict[$0] != nil }
+        let keys = ["title", "summary", "name", "subject", "targetTitle", "target_title",
+                    "source", "excerpt", "quote", "startLocal", "start", "startTime", "start_local", "start_time",
+                    "deadlineLocal", "plannedLocal", "remindAtLocal", "deadline_local", "planned_local", "remind_at_local"]
+        return keys.contains { stringValue(dict, keys: [$0]) != nil }
+            || normalizeDueDay(stringValue(dict, keys: ["dueDay", "due_day"])) != nil
+            || normalizeDayPart(stringValue(dict, keys: ["dayPart", "day_part"])) != nil
+            || LunarDate(stringValue(dict, keys: ["lunarDate", "lunar_date"])) != nil
     }
 
     static func extractJSONPayload(_ content: String) -> String {
@@ -353,7 +367,12 @@ public enum ExtractionDecoder {
             title = fallback.isEmpty ? "日程提醒" : String(fallback.prefix(24))
         }
 
-        let startLocal = stringValue(dict, keys: ["startLocal", "start", "startTime", "start_local", "start_time"])
+        let rawStart = stringValue(dict, keys: ["startLocal", "start", "startTime", "start_local", "start_time"])
+        let deadline = stringValue(dict, keys: ["deadlineLocal", "deadline_local", "dueLocal"])
+        let planned = stringValue(dict, keys: ["plannedLocal", "planned_local", "planLocal"])
+        let alarm = stringValue(dict, keys: ["remindAtLocal", "remind_at_local", "alarmLocal"])
+        let isDeadline = deadline != nil || (boolValue(dict, keys: ["isDeadline", "is_deadline", "deadline"]) ?? false)
+        let startLocal = deadline ?? rawStart ?? (isDeadline ? nil : planned)
         let endLocal = stringValue(dict, keys: ["endLocal", "end", "endTime", "end_local", "end_time"])
         let allDay = boolValue(dict, keys: ["allDay", "all_day", "isAllDay", "is_all_day"]) ?? false
         let location = String((stringValue(dict, keys: ["location", "place", "address"]) ?? "").prefix(1000))
@@ -378,8 +397,6 @@ public enum ExtractionDecoder {
         let dayPart = normalizeDayPart(stringValue(dict, keys: ["dayPart", "day_part"]))
         let rawLunar = stringValue(dict, keys: ["lunarDate", "lunar_date"])
         let lunarDate = LunarDate(rawLunar) != nil ? rawLunar : nil
-        let isDeadline = boolValue(dict, keys: ["isDeadline", "is_deadline", "deadline"]) ?? false
-
         let repeatRule = normalizeRepeatRule(stringValue(dict, keys: ["repeatRule", "repeat_rule"]))
         let repeatDays = normalizeRepeatDays(dict["repeatDays"] ?? dict["repeat_days"])
         let repeatUntil = stringValue(dict, keys: ["repeatUntil", "repeat_until"])
@@ -405,7 +422,7 @@ public enum ExtractionDecoder {
             assumptions: assumptions,
             source: source,
             extraReminderMinutes: extra.isEmpty ? [] : extra,
-            kind: kind,
+            kind: isDeadline ? "task" : kind,
             dueDay: dueDay,
             dayPart: dayPart,
             lunarDate: lunarDate,
@@ -419,6 +436,22 @@ public enum ExtractionDecoder {
             targetStartLocal: targetStartLocal,
             timingNote: nil
         )
+        if event.intent == .add {
+            if isDeadline {
+                event.plannedLocal = planned ?? (deadline != nil && rawStart != deadline ? rawStart : nil)
+            }
+            if !reminderKeyPresent || reminderMinutes != nil { event.remindAtLocal = alarm }
+            if event.remindAtLocal != nil && !reminderKeyPresent { event.reminderMinutes = nil }
+            if !isDeadline, event.startLocal == nil && dueDay == nil && dayPart == nil && lunarDate == nil {
+                event.startLocal = event.remindAtLocal
+            }
+        }
+        event.explicitReminder = reminderKeyPresent || !extra.isEmpty || event.remindAtLocal != nil
+        if reminderKeyPresent && reminderMinutes == nil { event.extraReminderMinutes = [] }
+        if !reminderKeyPresent, let first = extra.first {
+            event.reminderMinutes = first
+            event.extraReminderMinutes = Array(extra.dropFirst())
+        }
         if event.intent.touchesExistingEvent, (event.targetTitle ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
             targetTitle = event.title
             event.targetTitle = targetTitle
@@ -445,13 +478,13 @@ public enum ExtractionDecoder {
         for key in keys {
             guard let raw = dict[key], !(raw is NSNull) else { continue }
             if let intVal = raw as? Int { return intVal }
-            if let doubleVal = raw as? Double { return Int(doubleVal) }
+            if let doubleVal = raw as? Double { return Int(exactly: doubleVal.rounded(.towardZero)) }
             if let num = raw as? NSNumber { return num.intValue }
             if let s = raw as? String {
                 let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty || ["null", "nil"].contains(trimmed.lowercased()) { return nil }
                 if let parsed = Int(trimmed) { return parsed }
-                if let parsedDouble = Double(trimmed) { return Int(parsedDouble) }
+                if let parsedDouble = Double(trimmed) { return Int(exactly: parsedDouble.rounded(.towardZero)) }
             }
         }
         return nil
@@ -529,6 +562,7 @@ public enum ExtractionDecoder {
     private static func normalizeDueDay(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let key = raw.lowercased().replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: " ", with: "_")
+        if let chinese = DueDay.allCases.first(where: { $0.label == key }) { return chinese.rawValue }
         let mapped: String
         switch key {
         case "monday": mapped = "mon"
@@ -551,6 +585,7 @@ public enum ExtractionDecoder {
     private static func normalizeDayPart(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let key = raw.lowercased().replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: " ", with: "_")
+        if let chinese = DayPart.allCases.first(where: { $0.label == key }) { return chinese.rawValue }
         let mapped: String
         switch key {
         case "earlymorning", "dawn": mapped = "early_morning"

@@ -47,6 +47,11 @@ public struct AppPreferences: Codable, Sendable {
     public var reminderMinutes = 15
     public var allDayReminderMinutes = 540
     public var keepDraft = true
+    private var localTimePreferences: TimePreferences?
+    public var timePreferences: TimePreferences {
+        get { localTimePreferences ?? TimePreferences() }
+        set { localTimePreferences = newValue }
+    }
     /// Reminders destination for task-shaped drafts; empty until the user picks a list.
     public var reminderListID: String?
     public var tasksToReminders: Bool?
@@ -63,6 +68,11 @@ public struct AppPreferences: Codable, Sendable {
     public var confirmationRequired: Bool?
     public var submitWithEnter: Bool?
     public var hideAfterSubmit: Bool?
+    public var backgroundReceiptEnabled: Bool?
+    public var showBackgroundReceipt: Bool {
+        get { backgroundReceiptEnabled ?? true }
+        set { backgroundReceiptEnabled = newValue }
+    }
     public var customAllDayReminder: AllDayReminder?
     public var menuBarVisible: Bool?
     public var showMenuBar: Bool {
@@ -111,6 +121,10 @@ public struct ExtractedEvent: Codable, Equatable, Sendable {
     public var location: String
     public var notes: String
     public var reminderMinutes: Int?
+    /// True when the model supplied an alarm choice, including explicit silence.
+    public var explicitReminder: Bool?
+    /// Local policy for moving an inferred appointment alarm with the event.
+    public var dayPartReminder: DayPartReminder?
     public var missing: [String]
     public var assumptions: [String]
     public var source: String
@@ -127,6 +141,14 @@ public struct ExtractedEvent: Codable, Equatable, Sendable {
     public var lunarDate: String?
     /// The resolved instant is a deadline, so the reminders are placed ahead of it.
     public var isDeadline: Bool?
+    /// A deadline uses the existing system anchor (startLocal). Planning and absolute
+    /// alarms remain independent when the anchor is edited or rescheduled.
+    public var plannedLocal: String?
+    public var remindAtLocal: String?
+    public var inferredSlot: TimeSlot?
+    public var inferredStartLocal: String?
+    public var timeConcern: String?
+    public var deadlineLocal: String? { isDeadline == true ? startLocal : nil }
     /// Recurrence, expressed in the few shapes EventKit can represent exactly.
     public var repeatRule: String?
     public var repeatDays: [Int]?
@@ -148,7 +170,7 @@ public struct ExtractedEvent: Codable, Equatable, Sendable {
                 dueDay: String? = nil, dayPart: String? = nil, lunarDate: String? = nil, isDeadline: Bool? = nil,
                 repeatRule: String? = nil, repeatDays: [Int]? = nil, repeatUntil: String? = nil, repeatCount: Int? = nil,
                 action: String? = nil, targetTitle: String? = nil, targetStartLocal: String? = nil,
-                timingNote: String? = nil) {
+                timingNote: String? = nil, plannedLocal: String? = nil, remindAtLocal: String? = nil) {
         self.title = title; self.startLocal = startLocal; self.endLocal = endLocal
         self.timeZone = timeZone; self.allDay = allDay; self.location = location; self.notes = notes
         self.reminderMinutes = reminderMinutes; self.missing = missing
@@ -159,6 +181,7 @@ public struct ExtractedEvent: Codable, Equatable, Sendable {
         self.repeatUntil = repeatUntil; self.repeatCount = repeatCount
         self.action = action; self.targetTitle = targetTitle; self.targetStartLocal = targetStartLocal
         self.timingNote = timingNote
+        self.plannedLocal = plannedLocal; self.remindAtLocal = remindAtLocal
     }
 }
 
@@ -254,6 +277,10 @@ public struct Draft: Identifiable, Codable, Equatable, Sendable {
     /// The destination container: a calendar, or a Reminders list when the draft goes there.
     public var calendarID: String
     public var selected = true
+    /// The original input also contains operations no longer pending in this draft.
+    public var hasProcessedSiblings: Bool?
+    /// Only local evidence may request a deliberate second addition.
+    public var duplicateReason: String?
     public var reviewed = false
     public var conflictAcknowledged = false
     public var conflicts: [String] = []
@@ -299,6 +326,11 @@ public struct OperationReceipt: Codable, Identifiable, Sendable {
     public var eventID: String?
     public var fingerprint: String?
     public var warning: String?
+    /// Evidence of a separate fetch, distinct from a successful save call and iCloud sync.
+    public var readBack: Bool?
+    /// A local, in-place edit awaiting a definite result. Keep the last saved state alongside it.
+    public var pendingEvent: ExtractedEvent?
+    public var adjustmentRequestID: UUID?
     public var message: String
     /// The state of an existing event before this operation changed or removed it.
     public var previous: EventSnapshot?

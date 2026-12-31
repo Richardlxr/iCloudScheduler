@@ -447,6 +447,63 @@ check("drafts stored by earlier builds still decode without the new fields") {
 }
 
 
+check("Retry-After respects seconds and HTTP date, invalid values never force a retry") {
+    LLMClient.retryDelay("18") == 18 && LLMClient.retryDelay("Thu, 01 Jan 1970 00:00:14 GMT", now: Date(timeIntervalSince1970: 0)) == 14
+        && LLMClient.retryDelay("not a date").isInfinite
+}
+// Exercise the full decoder and resolver boundary with fixed model fixtures.
+func extracted(_ json: String, defaultReminder: Int? = 60) throws -> ExtractedEvent {
+    let raw = try ExtractionDecoder.decode(json, fallbackTimeZone: zone, defaultReminder: defaultReminder)
+    guard let item = raw.events.first else { throw AppError("Missing test output") }
+    return TimingResolver.apply(to: item, now: hintedNow, fallbackTimeZone: zone, defaultReminder: defaultReminder)
+}
+check("explicit silence survives task, deadline and ASAP resolution") {
+    for json in [#"{"title":"交表","kind":"task","dueDay":"tomorrow","reminderMinutes":null}"#,
+                 #"{"title":"交表","isDeadline":true,"dueDay":"fri","reminderMinutes":null,"extraReminderMinutes":[60]}"#,
+                 #"{"title":"买牛奶","kind":"task","reminderMinutes":null}"#] {
+        let value = try extracted(json)
+        guard value.startLocal != nil && value.allReminderMinutes.isEmpty else { return false }
+    }
+    return true
+}
+check("explicit deadline alarm and multiple alarms are preserved") {
+    let single = try extracted(#"{"title":"交表","isDeadline":true,"startLocal":"2026-09-25T17:00","reminderMinutes":30}"#)
+    let multi = try extracted(#"{"title":"交表","isDeadline":true,"dueDay":"fri","reminderMinutes":0,"extraReminderMinutes":[60,120]}"#)
+    return single.allReminderMinutes == [30] && multi.allReminderMinutes == [0,60,120]
+}
+check("default alarm policy is applied only for omitted fields") {
+    let json = #"{"title":"交表","isDeadline":true,"dueDay":"fri"}"#
+    let normal = try extracted(json)
+    let silent = try extracted(json, defaultReminder: nil)
+    return normal.allReminderMinutes == [0,1440] && silent.allReminderMinutes.isEmpty
+}
+check("empty and metadata-only objects never turn into synthetic calendar entries") {
+    let raw = try ExtractionDecoder.decode(#"{"events":[{},{"title":" "},{"kind":"task","reminderMinutes":0},{"summary":"买牛奶"}]}"#)
+    return raw.events.map(\.title) == ["买牛奶"]
+}
+check("bare clock remains an addable reminder") {
+    let e = try extracted(#"{"start":"2026-09-23T18:30"}"#)
+    return e.title == "日程提醒" && e.startLocal == "2026-09-23T18:30:00"
+}
+check("unusable explicit date never falls through to ASAP or generic weekday") {
+    let e = try extracted(#"{"title":"开会","source":"明天三点开会","startLocal":"tomorrow 3","dueDay":"asap"}"#)
+    return e.startLocal == nil && !DraftValidator.canAddAutomatically([Draft(event: e, calendarID: "test")], questions: [], now: hintedNow)
+}
+check("local recovery respects relative day, period, half hour, and minute") {
+    let a = try extracted(#"{"title":"开会","source":"明天下午三点半开会","startLocal":"tomorrow 3pm"}"#)
+    let b = try extracted(#"{"title":"开会","source":"后天 18:15 开会","dueDay":"tomorrow"}"#)
+    return a.startLocal == "2026-09-23T15:30:00" && b.startLocal == "2026-09-24T18:15:00"
+}
+check("ambiguous dates are not repaired as one guessed time") {
+    let e = try extracted(#"{"title":"开会","source":"明天下午三点或后天晚上八点","startLocal":"invalid"}"#)
+    return e.startLocal == nil
+}
+check("a date-only appointment and its relative day agree") {
+    let a = try extracted(#"{"title":"开会","kind":"event","dueDay":"tomorrow"}"#)
+    let b = try extracted(#"{"title":"开会","kind":"event","startLocal":"2026-09-23"}"#)
+    return a.startLocal == b.startLocal && b.startLocal == "2026-09-23T09:00:00"
+}
+
 // Changing or removing an existing event: the rules that keep it from happening by itself.
 let existing = CalendarMatch(id: "event-1", title: "组会", startLocal: "2026-09-23T14:00:00", endLocal: "2026-09-23T15:00:00",
                              allDay: false, timeZone: zone, calendarName: "工作", partOfSeries: false)
@@ -531,6 +588,9 @@ check("drafts stored before change support still decode as plain additions") {
     let restored = try JSONDecoder().decode(Draft.self, from: JSONSerialization.data(withJSONObject: old))
     return restored.intent == .add && restored.target == nil && !restored.usesReminders
 }
+
+runChineseScenarios()
+runDayPartReminderChecks()
 
 print("\n\(passed) passed, \(failed) failed. Offline checks only; no API keys or calendars accessed.")
 if failed > 0 { exit(1) }
