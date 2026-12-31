@@ -7,6 +7,11 @@ import Combine
 enum SchedulerMain {
     @MainActor static func main() {
         let app = NSApplication.shared
+        if CommandLine.arguments.contains("--interface-check") {
+            app.setActivationPolicy(.prohibited)
+            Task { @MainActor in exit(await InterfaceChecks.run()) }
+            app.run(); return
+        }
         if CommandLine.arguments.contains("--model-contract-check") {
             app.setActivationPolicy(.prohibited)
             Task { @MainActor in exit(await ModelContractChecks.run()) }
@@ -45,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     init(model: AppModel) { self.model = model; super.init() }
     private var statusItem: NSStatusItem?
     private var panel: QuickPanel?
+    private lazy var writeNotice = WriteNoticePanel()
     private var settingsWindow: NSWindow?
     private var hotkey: GlobalHotkey?
     private var statusObserver: AnyCancellable?
@@ -78,6 +84,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.hidePanel = { [weak self] in self?.hideCapture() }
         model.panelIsVisible = { [weak self] in self?.panel?.isVisible == true }
         model.presentFailure = { [weak self] title, message in self?.presentFailure(title: title, message: message) }
+        model.presentSuccess = { [weak self] notice in
+            self?.writeNotice.present(notice) { [weak self] in
+                guard let self, self.model.openReceipt(notice.batchID) else { return }
+                self.showCapture()
+            }
+        }
         model.resizePanel = { [weak self] in self?.resize() }
         hotkey = GlobalHotkey { [weak self] in self?.toggleCapture() }
         model.registerShortcut = { [weak self] key, modifiers in self?.hotkey?.register(key: key, modifiers: modifiers) ?? false }
@@ -121,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return item
     }
     @objc func showCapture() {
+        writeNotice.dismiss()
         if panel == nil {
             let window = QuickPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 380), styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
             window.title = "iCloudScheduler"; window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
@@ -143,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let anchor = saved.flatMap { $0.count == 2 ? NSPoint(x: $0[0], y: $0[1]) : nil }
         let screens = NSScreen.screens.map(\.visibleFrame)
         let fallback = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let height: CGFloat = model.stage == .input ? model.inputHeight : model.stage == .analyzing ? 245 : model.stage == .review ? model.reviewHeight : model.stage == .receipt ? model.receiptHeight : 440
+        let height = model.panelHeight
         panel.setContentSize(NSSize(width: 480, height: height))
         panel.setFrame(PanelPlacement.frame(size: panel.frame.size, anchor: anchor, screens: screens, fallback: fallback), display: true)
     }
@@ -166,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc private func showHistory() { model.setStage(.history); showCapture() }
     @objc func showSettings() {
+        writeNotice.dismiss()
         if settingsWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 630), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = "iCloudScheduler 设置"; window.isReleasedWhenClosed = false

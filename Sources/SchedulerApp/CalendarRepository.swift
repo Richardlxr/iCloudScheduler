@@ -3,6 +3,12 @@ import EventKit
 import CryptoKit
 import SchedulerCore
 
+/// Only local checks which definitely ran before any system mutation may throw this.
+struct CalendarRejection: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 @MainActor
 protocol CalendarAccess {
     var hasAccess: Bool { get }
@@ -15,8 +21,8 @@ protocol CalendarAccess {
     func conflicts(for draft: Draft) throws -> [String]
     func matches(for draft: Draft, now: Date) throws -> [CalendarMatch]
     func save(_ receipt: OperationReceipt, allDayReminder: AllDayReminder) throws -> OperationReceipt
-    func reschedule(_ receipt: OperationReceipt, startLocal: String, endLocal: String?, allDay: Bool, allDayReminder: AllDayReminder) throws -> OperationReceipt
-    func reconcile(_ receipt: OperationReceipt) throws -> OperationReceipt
+    func reschedule(_ receipt: OperationReceipt, event: ExtractedEvent, allDayReminder: AllDayReminder) throws -> OperationReceipt
+    func reconcile(_ receipt: OperationReceipt) async throws -> OperationReceipt
     func undo(_ receipt: OperationReceipt) throws -> OperationReceipt
 }
 
@@ -48,7 +54,9 @@ final class CalendarRepository: CalendarAccess {
         } else {
             guard hasAccess else { throw AppError("尚未获得日历完整访问权限。") }
         }
-        guard let calendar = store.calendar(withIdentifier: id), calendar.allowsContentModifications else {
+        let entity: EKEntityMask = reminders ? .reminder : .event
+        guard let calendar = store.calendar(withIdentifier: id), calendar.allowsContentModifications,
+              calendar.allowedEntityTypes.contains(entity) else {
             throw AppError(reminders ? "目标提醒事项清单不存在或不可写，请重新选择。" : "目标日历不存在或不可写，请重新选择。")
         }
         return calendar
@@ -63,14 +71,19 @@ final class CalendarRepository: CalendarAccess {
         }.prefix(8).map { $0.title ?? "已有日程" }
     }
     func save(_ receipt: OperationReceipt, allDayReminder: AllDayReminder) throws -> OperationReceipt {
-        let errors = DraftValidator.errors(receipt.draft)
-        guard errors.isEmpty else { throw AppError(errors.joined(separator: "\n")) }
-        switch receipt.draft.intent {
-        case .add:
-            return receipt.draft.usesReminders ? try saveReminder(receipt, allDayReminder: allDayReminder)
-                                               : try saveEvent(receipt, allDayReminder: allDayReminder)
-        case .update: return try applyUpdate(receipt)
-        case .cancel: return try applyCancel(receipt)
+        do {
+            let errors = DraftValidator.errors(receipt.draft)
+            guard errors.isEmpty else { throw AppError(errors.joined(separator: "\n")) }
+            switch receipt.draft.intent {
+            case .add:
+                return receipt.draft.usesReminders ? try saveReminder(receipt, allDayReminder: allDayReminder)
+                                                   : try saveEvent(receipt, allDayReminder: allDayReminder)
+            case .update: return try applyUpdate(receipt)
+            case .cancel: return try applyCancel(receipt)
+            }
+        } catch let error as AppError {
+            // All local validation runs before store.save/remove. EventKit errors remain uncertain.
+            throw CalendarRejection(message: error.localizedDescription)
         }
     }
     /// Existing events a change message might mean. Titles stay on this machine.
@@ -226,8 +239,8 @@ final class CalendarRepository: CalendarAccess {
         Self.applyTime(interval: interval, allDay: draft.event.allDay, timeZone: draft.event.timeZone, to: event)
         if draft.event.isPointReminder { event.availability = .free }
         event.location = draft.event.location
-        event.notes = draft.event.notes + (draft.event.notes.isEmpty ? "" : "\n\n") + receipt.marker
-        for alarm in try alarms(draft.event, start: interval.start, allDayReminder: allDayReminder, absolute: false) {
+        event.notes = Self.calendarNotes(draft.event, marker: receipt.marker)
+        for alarm in try Self.alarms(draft.event, start: interval.start, allDayReminder: allDayReminder, absolute: false) {
             event.addAlarm(alarm)
         }
         let recurrence = draft.event.recurrence
@@ -237,9 +250,10 @@ final class CalendarRepository: CalendarAccess {
         try store.save(event, span: recurrence == nil ? .thisEvent : .futureEvents, commit: true)
         var result = receipt
         result.eventID = event.eventIdentifier
-        let direct = event.eventIdentifier.flatMap { store.event(withIdentifier: $0) }
-        let byMarker = direct == nil ? ((try? find(result))?.first) : nil
-        let confirmed = direct ?? byMarker ?? event
+        let fetched = try? find(result)
+        let verified = fetched?.count == 1 ? fetched?.first : nil
+        result.readBack = verified != nil
+        let confirmed = verified ?? event
         result.eventID = confirmed.eventIdentifier ?? result.eventID
         result.status = "saved"; result.fingerprint = fingerprint(confirmed)
         let actualAlarms = alarmValues(confirmed.alarms)
@@ -256,12 +270,9 @@ final class CalendarRepository: CalendarAccess {
         let reminder = EKReminder(eventStore: store)
         reminder.calendar = list; reminder.title = draft.event.title
         reminder.notes = draft.event.notes + (draft.event.notes.isEmpty ? "" : "\n\n") + receipt.marker
-        var gregorian = Calendar(identifier: .gregorian)
-        gregorian.timeZone = TimeZone(identifier: draft.event.timeZone) ?? .current
-        let fields: Set<Calendar.Component> = draft.event.allDay ? [.year, .month, .day] : [.year, .month, .day, .hour, .minute]
-        reminder.dueDateComponents = gregorian.dateComponents(fields, from: interval.start)
+        try Self.applyReminderTime(draft.event, start: interval.start, to: reminder)
         // Reminders notify from an absolute date; a due date on its own stays silent.
-        for alarm in try alarms(draft.event, start: interval.start, allDayReminder: allDayReminder, absolute: true) {
+        for alarm in try Self.alarms(draft.event, start: interval.start, allDayReminder: allDayReminder, absolute: true) {
             reminder.addAlarm(alarm)
         }
         let recurrence = draft.event.recurrence
@@ -271,7 +282,9 @@ final class CalendarRepository: CalendarAccess {
         var result = receipt
         result.eventID = reminder.calendarItemIdentifier
         let fetched = store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder
-        let confirmed = (fetched?.notes?.contains(receipt.marker) == true ? fetched : nil) ?? reminder
+        let verified = fetched?.notes?.contains(receipt.marker) == true ? fetched : nil
+        result.readBack = verified != nil
+        let confirmed = verified ?? reminder
         result.eventID = confirmed.calendarItemIdentifier
         result.status = "saved"; result.fingerprint = fingerprint(confirmed)
         let actualAlarms = alarmValues(confirmed.alarms)
@@ -280,17 +293,38 @@ final class CalendarRepository: CalendarAccess {
         if let recurrence { result.message += "（\(recurrence.label)）" }
         return result
     }
-    private func alarms(_ event: ExtractedEvent, start: Date, allDayReminder: AllDayReminder, absolute: Bool) throws -> [EKAlarm] {
-        if event.allDay {
-            // An all-day item uses the fixed time from settings; extra offsets do not apply to it.
-            guard event.reminderMinutes != nil,
-                  let date = try Temporal.allDayAlarm(start: start, timeZone: event.timeZone, reminder: allDayReminder) else { return [] }
-            return [EKAlarm(absoluteDate: date)]
+    static func calendarNotes(_ event: ExtractedEvent, marker: String) -> String {
+        [event.notes, event.plannedSummary ?? "", marker].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    static func applyReminderTime(_ event: ExtractedEvent, start: Date, to reminder: EKReminder) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: event.timeZone) ?? .current
+        let date: Set<Calendar.Component> = [.calendar, .year, .month, .day]
+        let timed = date.union([.hour, .minute, .timeZone])
+        let plan = try event.plannedLocal.map { try Temporal.parse($0, timeZone: event.timeZone, allDay: false) }
+        // Assigning the due date can copy it into an empty start. Apply the independent plan last.
+        reminder.dueDateComponents = calendar.dateComponents(event.allDay ? date : timed, from: start)
+        reminder.startDateComponents = plan.map { calendar.dateComponents(timed, from: $0) }
+    }
+
+    static func alarms(_ event: ExtractedEvent, start: Date, allDayReminder: AllDayReminder, absolute: Bool) throws -> [EKAlarm] {
+        var result: [EKAlarm] = []
+        let fixed = try event.remindAtLocal.map { try Temporal.parse($0, timeZone: event.timeZone, allDay: false) }
+        if let fixed { result.append(EKAlarm(absoluteDate: fixed)) }
+        if event.allDay && event.explicitReminder != true {
+            if event.reminderMinutes != nil,
+               let date = try Temporal.allDayAlarm(start: start, timeZone: event.timeZone, reminder: allDayReminder), date != fixed {
+                result.append(EKAlarm(absoluteDate: date))
+            }
+        } else {
+            for minutes in event.allReminderMinutes {
+                let offset = -Double(minutes) * 60
+                let date = start.addingTimeInterval(offset)
+                if date != fixed { result.append(absolute ? EKAlarm(absoluteDate: date) : EKAlarm(relativeOffset: offset)) }
+            }
         }
-        return event.allReminderMinutes.map { minutes in
-            absolute ? EKAlarm(absoluteDate: start.addingTimeInterval(Double(-minutes * 60)))
-                     : EKAlarm(relativeOffset: Double(-minutes * 60))
-        }
+        return result
     }
     static func rule(_ recurrence: Recurrence, timeZone: String) throws -> EKRecurrenceRule {
         var end: EKRecurrenceEnd?
@@ -315,42 +349,72 @@ final class CalendarRepository: CalendarAccess {
                                     weeksOfTheYear: nil, daysOfTheYear: nil, setPositions: nil, end: end)
         }
     }
-    func reconcile(_ receipt: OperationReceipt) throws -> OperationReceipt {
-        var result = receipt
-        if receipt.draft.usesReminders {
-            guard hasReminderAccess else { throw AppError("需要提醒事项权限才能核对写入结果。") }
-            if let id = receipt.eventID, let saved = store.calendarItem(withIdentifier: id) as? EKReminder,
-               saved.notes?.contains(receipt.marker) == true {
-                result.status = "saved"
-                result.message = "已在提醒事项中找到这条待办。恢复记录不提供自动撤销，请自行核对。"
-            } else {
-                result.status = "uncertain"
-                result.message = "暂未在提醒事项中找到这条待办。可能仍在同步，请检查提醒事项；不会自动重建。"
-            }
-            return result
+    /// A crash after EventKit accepted a reminder may leave only its operation marker.
+    /// Fetch within the original list and return identifiers only. Never infer identity from a title.
+    private func reminderIDs(for receipt: OperationReceipt) async throws -> [String] {
+        if let id = receipt.eventID, let reminder = store.calendarItem(withIdentifier: id) as? EKReminder,
+           reminder.notes?.contains(receipt.marker) == true { return [id] }
+        guard let list = store.calendar(withIdentifier: receipt.draft.calendarID),
+              list.allowedEntityTypes.contains(.reminder) else {
+            throw AppError("无法读取原提醒事项清单，请在提醒事项中核对。")
         }
-        guard hasAccess else { throw AppError("需要日历权限才能核对写入结果。") }
-        let matches = try find(receipt)
-        if matches.count == 1, let event = matches.first {
-            result.status = "saved"; result.eventID = event.eventIdentifier
-            // An interrupted write cannot establish whether fields were subsequently edited.
-            // Keep fingerprint nil: show a receipt, but require manual deletion rather than unsafe undo.
-            result.message = "已找到本次事件。恢复记录不提供自动撤销，请到系统日历核对。"
-        } else {
+        let predicate = store.predicateForReminders(in: [list])
+        let marker = receipt.marker
+        return try await withCheckedThrowingContinuation { continuation in
+            store.fetchReminders(matching: predicate) { items in
+                guard let items else {
+                    continuation.resume(throwing: AppError("暂时无法读取提醒事项，未重新写入。"))
+                    return
+                }
+                let matches = items.lazy.filter { $0.notes?.contains(marker) == true }.prefix(2)
+                continuation.resume(returning: matches.map(\.calendarItemIdentifier))
+            }
+        }
+    }
+
+    static func readBackResult(_ receipt: OperationReceipt, matchingIDs: [String]) -> OperationReceipt {
+        var result = receipt
+        let target = receipt.draft.usesReminders ? "提醒事项" : "日历"
+        if matchingIDs.count == 1, let id = matchingIDs.first {
+            result.readBack = true
+            result.eventID = id
+            result.message = "已在\(target)找到这项记录。"
+            if receipt.status != "saved" {
+                result.status = "saved"
+                result.fingerprint = nil
+                result.message = "已在\(target)找到这项记录。恢复前的修改无法核实，请在系统中调整。"
+            }
+        } else if receipt.status != "saved" {
             result.status = "uncertain"
-            result.message = matches.isEmpty ? "暂未找到事件。可能仍在同步，请检查系统日历；不会自动重建。" : "发现多个同标记事件，请在系统日历核对。"
+            result.message = matchingIDs.isEmpty
+                ? "暂未在\(target)找到，可能仍在同步。请勿重复提交。"
+                : "在\(target)发现多个相同标记，请在系统中核对。"
         }
         return result
     }
-    func reschedule(_ receipt: OperationReceipt, startLocal: String, endLocal: String?, allDay: Bool, allDayReminder: AllDayReminder) throws -> OperationReceipt {
+
+    func reconcile(_ receipt: OperationReceipt) async throws -> OperationReceipt {
+        guard receipt.draft.intent == .add, ["prepared", "uncertain", "saved"].contains(receipt.status) else { return receipt }
+        if receipt.draft.usesReminders {
+            guard hasReminderAccess else { throw AppError("需要提醒事项权限才能核对写入结果。") }
+            let ids = try await reminderIDs(for: receipt)
+            return Self.readBackResult(receipt, matchingIDs: ids)
+        }
+        let events = try find(receipt)
+        return Self.readBackResult(receipt, matchingIDs: events.compactMap(\.eventIdentifier))
+    }
+    func reschedule(_ receipt: OperationReceipt, event updatedEvent: ExtractedEvent, allDayReminder: AllDayReminder) throws -> OperationReceipt {
+        do { return try applyReschedule(receipt, event: updatedEvent, allDayReminder: allDayReminder) }
+        catch let error as AppError { throw CalendarRejection(message: error.localizedDescription) }
+    }
+
+    private func applyReschedule(_ receipt: OperationReceipt, event updatedEvent: ExtractedEvent, allDayReminder: AllDayReminder) throws -> OperationReceipt {
         guard receipt.status == "saved", receipt.draft.intent == .add,
               let originalFingerprint = receipt.fingerprint else {
             throw AppError("这条记录无法直接改时间，请在系统日历处理。")
         }
-        var updatedEvent = receipt.draft.event
-        updatedEvent.startLocal = startLocal
-        updatedEvent.endLocal = endLocal
-        updatedEvent.allDay = allDay
+        let allDay = updatedEvent.allDay
+        if let error = updatedEvent.independentTimeErrors.first { throw AppError(error) }
         let interval = try Temporal.interval(updatedEvent)
         var result = receipt
         result.draft.event = updatedEvent
@@ -363,19 +427,18 @@ final class CalendarRepository: CalendarAccess {
                 throw AppError("这条待办已被修改、完成或删除，无法从这里改时间。")
             }
             _ = try calendar(reminder.calendar.calendarIdentifier, reminders: true)
-            var gregorian = Calendar(identifier: .gregorian)
-            gregorian.timeZone = TimeZone(identifier: updatedEvent.timeZone) ?? .current
-            let fields: Set<Calendar.Component> = allDay ? [.year, .month, .day] : [.year, .month, .day, .hour, .minute]
-            reminder.dueDateComponents = gregorian.dateComponents(fields, from: interval.start)
+            let requestedAlarms = try Self.alarms(updatedEvent, start: interval.start, allDayReminder: allDayReminder, absolute: true)
+            try Self.applyReminderTime(updatedEvent, start: interval.start, to: reminder)
             for existingAlarm in reminder.alarms ?? [] { reminder.removeAlarm(existingAlarm) }
-            for alarm in try alarms(updatedEvent, start: interval.start, allDayReminder: allDayReminder, absolute: true) {
+            for alarm in requestedAlarms {
                 reminder.addAlarm(alarm)
             }
             try store.save(reminder, commit: true)
-            if let saved = store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder {
-                result.fingerprint = fingerprint(saved)
-            }
+            let saved = store.calendarItem(withIdentifier: reminder.calendarItemIdentifier) as? EKReminder
+            result.readBack = saved?.notes?.contains(receipt.marker) == true
+            result.fingerprint = fingerprint(result.readBack == true ? (saved ?? reminder) : reminder)
             result.message = "已调整时间，并更新到提醒事项。"
+            if let saved, alarmValues(saved.alarms) != alarmValues(requestedAlarms) { result.warning = "已保存，但系统调整了提醒。请在提醒事项中核对。" }
             return result
         }
 
@@ -387,17 +450,24 @@ final class CalendarRepository: CalendarAccess {
             throw AppError("事件已被修改、删除或无法唯一定位，无法从这里改时间。")
         }
         _ = try calendar(event.calendar.calendarIdentifier)
+        let requestedAlarms = try Self.alarms(updatedEvent, start: interval.start, allDayReminder: allDayReminder, absolute: false)
         Self.applyTime(interval: interval, allDay: allDay, timeZone: updatedEvent.timeZone, to: event)
+        if updatedEvent.plannedLocal != receipt.draft.event.plannedLocal {
+            event.notes = Self.calendarNotes(updatedEvent, marker: receipt.marker)
+        }
         event.availability = updatedEvent.isPointReminder ? .free : .busy
         for existingAlarm in event.alarms ?? [] { event.removeAlarm(existingAlarm) }
-        for alarm in try alarms(updatedEvent, start: interval.start, allDayReminder: allDayReminder, absolute: false) {
+        for alarm in requestedAlarms {
             event.addAlarm(alarm)
         }
         try store.save(event, span: series ? .futureEvents : .thisEvent, commit: true)
-        let saved = event.eventIdentifier.flatMap { store.event(withIdentifier: $0) } ?? event
+        let fetched = event.eventIdentifier.flatMap { store.event(withIdentifier: $0) }
+        result.readBack = fetched?.notes?.contains(receipt.marker) == true
+        let saved = result.readBack == true ? (fetched ?? event) : event
         result.eventID = saved.eventIdentifier ?? result.eventID
         result.fingerprint = fingerprint(saved)
         result.message = "已调整时间，iCloud 同步由系统完成。"
+        if alarmValues(saved.alarms) != alarmValues(requestedAlarms) { result.warning = "已保存，但系统调整了提醒。请在日历中核对。" }
         return result
     }
     func undo(_ receipt: OperationReceipt) throws -> OperationReceipt {
@@ -489,11 +559,12 @@ final class CalendarRepository: CalendarAccess {
         return digest(values)
     }
     private func fingerprint(_ reminder: EKReminder) -> String {
-        let values: [String] = [reminder.calendar.calendarIdentifier, reminder.title ?? "",
+        var values: [String] = [reminder.calendar.calendarIdentifier, reminder.title ?? "",
                                String(describing: reminder.dueDateComponents), String(reminder.isCompleted),
                                reminder.notes ?? "", reminder.url?.absoluteString ?? "",
                                String(reminder.hasRecurrenceRules), String(describing: reminder.lastModifiedDate),
                                alarmValues(reminder.alarms).joined(separator: ",")]
+        if let plan = reminder.startDateComponents { values.append(String(describing: plan)) }
         return digest(values)
     }
     private func digest(_ values: [String]) -> String {

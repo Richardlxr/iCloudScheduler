@@ -5,11 +5,18 @@ import EventKit
 import ServiceManagement
 import SchedulerCore
 
-enum CaptureStage { case input, analyzing, review, receipt, history }
+enum CaptureStage { case input, analyzing, review, receipt, history, notes, adjustment }
+
+struct AdjustmentPreview: Identifiable {
+    var id: UUID { receipt.id }
+    let receipt: OperationReceipt
+    let proposed: ExtractedEvent?
+    let problem: String?
+}
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general = "通用", models = "模型配置", calendar = "日历与提醒", privacy = "隐私与数据", updates = "软件更新"
+    case general = "通用", models = "模型配置", calendar = "日历与提醒", time = "常用时间", privacy = "隐私与数据", updates = "软件更新"
     var id: String { rawValue }
-    var icon: String { switch self { case .general: "slider.horizontal.3"; case .models: "cpu"; case .calendar: "calendar"; case .privacy: "checkmark.shield"; case .updates: "arrow.triangle.2.circlepath" } }
+    var icon: String { switch self { case .general: "slider.horizontal.3"; case .models: "cpu"; case .calendar: "calendar"; case .time: "clock"; case .privacy: "checkmark.shield"; case .updates: "arrow.triangle.2.circlepath" } }
 }
 
 @MainActor
@@ -17,6 +24,38 @@ final class AppModel: ObservableObject {
     typealias Extractor = (PreparedInput, ProviderConfig, String, Date, String, Int) async throws -> Extraction
     @Published var preferences = AppPreferences()
     @Published var text = ""
+    @Published private(set) var localNotes: [LocalNote] = []
+    @Published private(set) var recentNoteID: UUID?
+    @Published private(set) var adjustments: [AdjustmentPreview] = []
+    @Published var adjustmentID: UUID?
+    private var activeID = UUID()
+    @Published var nextText = ""
+    @Published private(set) var pendingTexts: [PendingText] = []
+    private var submitted: Date?
+    // Never persist providers, endpoints or learning history with the queue.
+    private struct CapturePolicy: Equatable {
+        let config: ProviderConfig
+        let calendarID: String
+        let reminderListID: String?
+        let tasksToReminders: Bool
+        let timeZone: String
+        let reminder: Int
+        let allDay: AllDayReminder
+        let timePreferences: TimePreferences
+        let background: Bool
+        let confirm: Bool
+    }
+
+    private var capturePolicy: CapturePolicy {
+        CapturePolicy(config: activeConfig, calendarID: preferences.calendarID,
+                      reminderListID: preferences.reminderListID, tasksToReminders: preferences.sendTasksToReminders,
+                      timeZone: preferences.timeZone, reminder: preferences.reminderMinutes, allDay: preferences.allDayReminder,
+                      timePreferences: preferences.timePreferences, background: preferences.runInBackground,
+                      confirm: preferences.confirmBeforeAdding)
+    }
+    private var queuedPolicies: [UUID: CapturePolicy] = [:]
+    private var pendingAttachments: [UUID: [Attachment]] = [:]
+    @Published private(set) var needsOriginalAttachment = false
     @Published var attachments: [Attachment] = []
     @Published var drafts: [Draft] = []
     @Published var questions: [String] = []
@@ -40,8 +79,11 @@ final class AppModel: ObservableObject {
     @Published var activityLabel = "准备就绪"
     @Published var receipts: [OperationReceipt] = []
     @Published var batchReceipts: [OperationReceipt] = []
+    @Published var inspectingBatchID: UUID?
+    @Published private(set) var verifyingIDs = Set<UUID>()
     @Published var diagnostics: [DiagnosticEntry] = []
     @Published var editingID: UUID?
+    @Published var expandingEditor = false
     @Published var isDemo = false
     @Published var loginEnabled = false
     @Published var shortcutRecording = false
@@ -49,14 +91,17 @@ final class AppModel: ObservableObject {
     var showSettings: (() -> Void)?
     var hidePanel: (() -> Void)?
     var resizePanel: (() -> Void)?
+    var presentSuccess: ((WriteNotice) -> Void)?
     var presentFailure: ((String, String) -> Void)?
     var panelIsVisible: () -> Bool = { true }
     var registerShortcut: ((UInt32, UInt32) -> Bool)?
     private var store: LocalStore?
     let calendar: any CalendarAccess
     private let readKey: (String) throws -> String
-    private let extractWithDiag: (PreparedInput, ProviderConfig, String, Date, String, Int, Bool) async throws -> ExtractionResult
+    private let extractWithDiag: (PreparedInput, ProviderConfig, String, Date, String, Int, Bool, TimePreferences) async throws -> ExtractionResult
     private let client = LLMClient()
+    var waitForConnection: () async -> Bool = { await Connectivity.waitForPath() }
+    var waitForRetry: (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
     private var generation: Task<Void, Never>?
     private var revision = UUID()
     private var configRevision = UUID()
@@ -69,7 +114,7 @@ final class AppModel: ObservableObject {
          extractor: Extractor? = nil, integrateSystem: Bool = true) {
         self.calendar = calendar ?? CalendarRepository(); self.readKey = readKey
         if let custom = extractor {
-            self.extractWithDiag = { input, config, key, now, zone, reminder, usedLocalOCR in
+            self.extractWithDiag = { input, config, key, now, zone, reminder, usedLocalOCR, _ in
                 let result = try await custom(input, config, key, now, zone, reminder)
                 let diag = DiagnosticEntry(providerID: config.id, providerName: config.name, model: config.model,
                                            httpStatus: 200, usedFallbackParams: false, usedLocalOCR: usedLocalOCR,
@@ -77,8 +122,8 @@ final class AppModel: ObservableObject {
                 return ExtractionResult(extraction: result, diagnostic: diag)
             }
         } else {
-            self.extractWithDiag = { input, config, key, now, zone, reminder, usedLocalOCR in
-                try await LLMClient().extractWithDiagnostics(input: input, config: config, key: key, now: now, timeZone: zone, reminder: reminder, usedLocalOCR: usedLocalOCR)
+            self.extractWithDiag = { input, config, key, now, zone, reminder, usedLocalOCR, timeRules in
+                try await LLMClient().extractWithDiagnostics(input: input, config: config, key: key, now: now, timeZone: zone, reminder: reminder, usedLocalOCR: usedLocalOCR, preferences: timeRules)
             }
         }
         smokeMode = !integrateSystem || CommandLine.arguments.contains("--ui-smoke")
@@ -88,16 +133,33 @@ final class AppModel: ObservableObject {
             try local.prune(); receipts = try local.receipts()
             diagnostics = local.loadDiagnostics()
             if preferences.keepDraft, let saved = try local.loadDraft() {
+                pendingTexts = (saved.pendingTexts ?? []).filter { $0.submitted > Date().addingTimeInterval(-7 * 86400) }
+                submitted = saved.submitted
+                nextText = saved.nextText ?? ""
                 // Never restore a consumed draft: the journal is authoritative after a crash.
-                let consumed = Set(receipts.map { $0.draft.id })
-                let completed = Set(receipts.filter { $0.status == "saved" && $0.warning == nil }.map { $0.draft.id })
-                if !saved.drafts.isEmpty && saved.drafts.allSatisfy({ completed.contains($0.id) }) {
-                    try local.clearDraft()
+                let consumed = Set(receipts.filter { $0.status != "failed" }.map { $0.draft.id })
+                pendingTexts = pendingTexts.compactMap { item in
+                    guard let list = item.drafts, !list.isEmpty else { return item }
+                    var copy = item
+                    copy.drafts = Self.remaining(list, removing: consumed)
+                    return copy.drafts?.isEmpty == true ? nil : copy
+                }
+                let savedNote = try saved.activeID.map { try !local.notes(id: $0).isEmpty } ?? false
+                let submittedChange = saved.activeID.map { id in receipts.contains { $0.adjustmentRequestID == id } } ?? false
+                if savedNote || submittedChange || (!saved.drafts.isEmpty && saved.drafts.allSatisfy({ consumed.contains($0.id) })) {
+                    submitted = nil
+                    if pendingTexts.isEmpty && nextText.isEmpty { try local.clearDraft() }
+                    else { try local.saveDraft(.init(text: "", drafts: [], questions: [], pendingTexts: pendingTexts, nextText: nextText)) }
                 } else {
+                    activeID = saved.activeID ?? UUID()
                     text = saved.text
-                    drafts = saved.drafts.filter { !consumed.contains($0.id) }
+                    drafts = Self.remaining(saved.drafts, removing: consumed)
+                    needsOriginalAttachment = saved.needsOriginalAttachment == true
                     questions = saved.questions
-                    if !drafts.isEmpty { stage = .review }
+                    if !drafts.isEmpty {
+                        refreshExpiredDayPartReminders()
+                        stage = .review
+                    }
                 }
             }
         } catch { errorMessage = error.localizedDescription; store = nil }
@@ -106,7 +168,12 @@ final class AppModel: ObservableObject {
         if !smokeMode {
             configuredProviderIDs = Set(preferences.providers.filter { KeychainStore.contains(provider: $0.id) }.map(\.id))
         }
-        if !smokeMode { refreshCalendars() }
+        if !smokeMode {
+            refreshCalendars()
+            for receipt in receipts where receipt.status == "prepared" || receipt.status == "uncertain" || receipt.readBack == false {
+                scheduleReadBack(receipt)
+            }
+        }
         loginEnabled = !smokeMode && SMAppService.mainApp.status == .enabled
         storeObserver = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.refreshCalendars(); self?.refreshConflicts() }
@@ -124,7 +191,9 @@ final class AppModel: ObservableObject {
             try store.savePreferences(updated); preferences = updated
         } catch { errorMessage = error.localizedDescription }
     }
-    var canAnalyze: Bool { !writing && !isGenerating && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
+    var referenceDate: Date? { submitted }
+    var sourceLocked: Bool { drafts.contains { $0.hasProcessedSiblings == true } }
+    var canAnalyze: Bool { !writing && !isGenerating && stage == .input && drafts.isEmpty && !needsOriginalAttachment && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
     var selectedDrafts: [Draft] { drafts.filter(\.selected) }
     var canWrite: Bool {
         !isDemo && !writing && !isGenerating && editingID == nil && !selectedDrafts.isEmpty &&
@@ -145,7 +214,10 @@ final class AppModel: ObservableObject {
         if intents == [.cancel] { return selectedDrafts.count == 1 ? "确认取消这条日程" : "确认取消 \(selectedDrafts.count) 条日程" }
         if intents == [.update] { return selectedDrafts.count == 1 ? "确认改期" : "确认改期 \(selectedDrafts.count) 项" }
         if intents.contains(where: \.touchesExistingEvent) { return "确认处理 \(selectedDrafts.count) 项" }
+        if selectedDrafts.contains(where: { $0.duplicateReason != nil }) { return "确认再次添加" }
         if selectedDrafts.contains(where: { !$0.conflicts.isEmpty }) { return selectedDrafts.count == 1 ? "仍然添加" : "仍然添加 \(selectedDrafts.count) 项" }
+        if selectedDrafts.allSatisfy(\.usesReminders) { return "加入提醒事项" }
+        if selectedDrafts.contains(where: \.usesReminders) { return "添加 \(selectedDrafts.count) 项" }
         return selectedDrafts.count == 1 ? "添加到日历" : "添加 \(selectedDrafts.count) 项到日历"
     }
     func confirmAndWriteSelected() {
@@ -165,9 +237,15 @@ final class AppModel: ObservableObject {
         }
         // Refresh before acknowledging. If the conflict changed since it was shown, display it first.
         let previous = selectedDrafts.map { $0.conflicts }
+        let priorDuplicates = selectedDrafts.map(\.duplicateReason)
+        detectRepeatedAdditions()
         refreshConflicts(notify: false)
         guard previous == selectedDrafts.map({ $0.conflicts }) else {
             reportFailure("冲突已变化", "请检查更新后的冲突，再选择仍然添加。"); return
+        }
+        if selectedDrafts.map(\.duplicateReason) != priorDuplicates && selectedDrafts.contains(where: { $0.duplicateReason != nil }) {
+            reportFailure("可能重复", "近期记录里有相同的安排，请核对后确认。")
+            return
         }
         if selectedDrafts.contains(where: { $0.intent.touchesExistingEvent }) {
             // The target may have moved since it was listed; re-match and stop if anything changed.
@@ -183,7 +261,7 @@ final class AppModel: ObservableObject {
         writeSelected(dismissWhenClean: true)
     }
     func deleteSelectedDrafts() {
-        guard !writing, !isGenerating, !selectedDrafts.isEmpty else { return }
+        guard !writing, !isGenerating, editingID == nil, !selectedDrafts.isEmpty else { return }
         do {
             try finishDraftOperation(removing: Set(selectedDrafts.map(\.id)), hideAfter: true)
             activityLabel = "已删除待添加日程"
@@ -191,15 +269,23 @@ final class AppModel: ObservableObject {
             reportFailure("草稿删除未完成", error.localizedDescription)
         }
     }
+    private static func remaining(_ items: [Draft], removing ids: Set<UUID>) -> [Draft] {
+        let partial = items.contains { ids.contains($0.id) }
+        return items.compactMap { draft in
+            guard !ids.contains(draft.id) else { return nil }
+            var result = draft
+            if partial { result.hasProcessedSiblings = true }
+            return result
+        }
+    }
+
     private func finishDraftOperation(removing ids: Set<UUID>, hideAfter: Bool) throws {
         guard let store else { throw AppError("本机存储不可用，无法清理这次输入。") }
-        let pending = drafts.filter { !ids.contains($0.id) }
+        let pending = Self.remaining(drafts, removing: ids)
         // Persist the end of the operation before dismissing, including for background writes.
-        if preferences.keepDraft && !pending.isEmpty {
-            try store.saveDraft(.init(text: text, drafts: pending, questions: questions))
-        } else {
-            try store.clearDraft()
-        }
+        try saveSession(store, text: pending.isEmpty ? "" : text, drafts: pending,
+                        questions: pending.isEmpty ? [] : questions, containsAttachments: !pending.isEmpty && (!attachments.isEmpty || needsOriginalAttachment))
+        if pending.isEmpty { submitted = nil; needsOriginalAttachment = false }
         drafts = pending; editingID = nil; errorMessage = nil; statusMessage = ""
         if hideAfter {
             batchReceipts = []
@@ -217,8 +303,22 @@ final class AppModel: ObservableObject {
             setStage(.receipt)
         }
     }
+    var panelHeight: CGFloat {
+        switch stage {
+        case .input: inputHeight
+        case .analyzing: 310
+        case .review: reviewHeight
+        case .receipt: receiptHeight
+        case .history: expandingEditor ? 630 : 440
+        case .notes: 440
+        case .adjustment: adjustments.count > 1 ? 540 : 375
+        }
+    }
+
     var inputHeight: CGFloat {
-        var height: CGFloat = 318
+        var height: CGFloat = pendingTexts.isEmpty ? 318 : 368
+        if submitted != nil || !nextText.isEmpty { height += 52 }
+        if needsOriginalAttachment { height += 54 }
         if errorMessage != nil { height += 84 }
         for attachment in attachments {
             height += attachment.kind == "pdf" ? 98 : 60
@@ -236,14 +336,14 @@ final class AppModel: ObservableObject {
             if !draft.conflicts.isEmpty { height += 52 }
             if !DraftValidator.errorsAfterReview(draft).isEmpty { height += 45 }
         }
-        if editingID != nil { height += 330 }
+        if editingID != nil { return 610 }
         if !questions.isEmpty { height += 50 }
         return min(660, max(320, height))
     }
     var receiptHeight: CGFloat {
         let items = batchReceipts
         if items.isEmpty { return 340 }
-        var height: CGFloat = 155
+        var height: CGFloat = expandingEditor ? 382 : 135
         for item in items {
             height += 188
             if !item.draft.conflicts.isEmpty { height += 34 }
@@ -253,6 +353,8 @@ final class AppModel: ObservableObject {
         return min(650, max(340, height))
     }
     func inputChanged() {
+        guard !sourceLocked else { return }
+        submitted = nil; errorMessage = nil; activeID = UUID()
         generation?.cancel(); revision = UUID(); isGenerating = false; drafts = []; questions = []; isDemo = false
         if stage == .analyzing { stage = .input; resizePanel?() }
         persistDraft()
@@ -262,12 +364,220 @@ final class AppModel: ObservableObject {
         catch { errorMessage = error.localizedDescription }
         applyAppearance()
     }
+    func changeTimePreferences(_ change: (inout TimePreferences) -> Void) {
+        var updated = preferences
+        change(&updated.timePreferences)
+        guard updated.timePreferences != preferences.timePreferences else { return }
+        do {
+            guard let store else { throw AppError("本机存储不可用，常用时间未保存。") }
+            try store.savePreferences(updated)
+            preferences = updated
+        } catch { errorMessage = "常用时间未保存，\(error.localizedDescription)" }
+    }
+
+    private func recordCorrection(_ receipt: OperationReceipt) {
+        let event = receipt.draft.event
+        guard preferences.timePreferences.learningEnabled, receipt.status == "saved", event.intent == .add,
+              let slot = event.inferredSlot, let inferred = event.inferredStartLocal else { return }
+        changeTimePreferences { rules in
+            rules.removeObservation(id: receipt.id)
+            guard !event.allDay, event.isDeadline != true, event.recurrence == nil,
+                  let actual = event.startLocal, inferred.prefix(10) == actual.prefix(10),
+                  inferred.prefix(16) != actual.prefix(16),
+                  let time = try? Temporal.interval(event).start, let zone = TimeZone(identifier: event.timeZone) else { return }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            let minute = calendar.component(.hour, from: time) * 60 + calendar.component(.minute, from: time)
+            rules.observe(slot: slot, minute: minute, id: receipt.id)
+        }
+    }
+
+    private func saveSession(_ store: LocalStore, text: String, drafts: [Draft], questions: [String],
+                             containsAttachments: Bool? = nil) throws {
+        let hasAttachments = containsAttachments ?? (!attachments.isEmpty || needsOriginalAttachment)
+        if preferences.keepDraft && (!text.isEmpty || !drafts.isEmpty || !questions.isEmpty || !pendingTexts.isEmpty || !nextText.isEmpty || hasAttachments) {
+            try store.saveDraft(.init(text: text, drafts: drafts, questions: questions,
+                                      activeID: text.isEmpty ? nil : activeID, pendingTexts: pendingTexts, submitted: text.isEmpty && !hasAttachments ? nil : submitted,
+                                      nextText: nextText.isEmpty ? nil : nextText, needsOriginalAttachment: hasAttachments))
+        } else { try store.clearDraft() }
+    }
+
     func persistDraft() {
         guard let store, !isDemo else { return }
+        do { try saveSession(store, text: text, drafts: drafts, questions: questions) }
+        catch { errorMessage = "草稿保存失败：\(error.localizedDescription)" }
+    }
+
+    var canSaveNote: Bool {
+        stage == .input && drafts.isEmpty && !isGenerating && !writing && !needsOriginalAttachment &&
+            attachments.isEmpty && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func showNotes() {
+        guard let store, !isGenerating, !writing, stage == .input else { return }
         do {
-            if preferences.keepDraft && (!text.isEmpty || !drafts.isEmpty || !questions.isEmpty) { try store.saveDraft(.init(text: text, drafts: drafts, questions: questions)) }
-            else { try store.clearDraft() }
-        } catch { errorMessage = "草稿保存失败：\(error.localizedDescription)" }
+            localNotes = try store.notes()
+            recentNoteID = nil
+            setStage(.notes)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func saveLocalNote() {
+        guard canSaveNote else { return }
+        guard let store else { errorMessage = "本机存储不可用，小记未保存。"; return }
+        let body = LocalNote.explicitContent(text) ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard body.count <= 20_000 else { errorMessage = "一条小记最多 2 万字，原文仍在输入框中。"; return }
+        let note = LocalNote(id: activeID, created: Date(), body: body)
+        do {
+            try store.saveNote(note)
+        } catch { reportFailure("小记未保存", error.localizedDescription); return }
+        // The note is already durable. A cleanup failure must not imply that another save is needed.
+        recentNoteID = note.id
+        activeID = UUID(); text = ""; submitted = nil; questions = []; errorMessage = nil
+        activityLabel = "小记已存到本机"
+        do {
+            localNotes = try store.notes()
+            try saveSession(store, text: "", drafts: [], questions: [])
+        } catch {
+            if !localNotes.contains(where: { $0.id == note.id }) { localNotes.insert(note, at: 0) }
+            errorMessage = "小记已保存，本机列表或输入状态未能刷新。无需重复保存。"
+        }
+        setStage(.notes)
+    }
+
+    func deleteNote(_ note: LocalNote) {
+        guard let store, stage == .notes, localNotes.contains(note) else { return }
+        do {
+            try store.deleteNote(note.id)
+            localNotes.removeAll { $0.id == note.id }
+            if recentNoteID == note.id { recentNoteID = nil }
+            activityLabel = "已删除小记"
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func useNote(_ note: LocalNote) {
+        guard stage == .notes, text.isEmpty, attachments.isEmpty, !needsOriginalAttachment, drafts.isEmpty, !isGenerating else { return }
+        text = note.body
+        inputChanged()
+        setStage(.input)
+    }
+
+    /// Put an unparsed text aside without submitting or overwriting another pending input.
+    func deferText() {
+        guard let store, stage == .input, !isGenerating, !writing, drafts.isEmpty, attachments.isEmpty, !needsOriginalAttachment,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let item = pendingText(text, submitted: submitted ?? Date(), background: false)
+        pendingTexts.append(item)
+        do {
+            try saveSession(store, text: "", drafts: [], questions: [])
+            text = ""; submitted = nil; questions = []; errorMessage = nil
+            activityLabel = preferences.keepDraft ? "文字已留在本机待处理" : "文字仅保留到退出应用"
+            resizePanel?()
+        } catch {
+            pendingTexts.removeLast()
+            errorMessage = "暂存失败，原文仍在输入框中。"
+        }
+    }
+
+    /// Preserve the actual pending draft IDs instead of re-extracting their original batch.
+    func setReviewAside() {
+        guard let store, !drafts.isEmpty, !isGenerating, !writing, !isDemo, editingID == nil else { return }
+        var item = pendingText(text, submitted: submitted ?? Date(), background: false)
+        item.drafts = drafts
+        item.questions = questions
+        item.needsOriginalAttachment = !attachments.isEmpty || needsOriginalAttachment
+        pendingTexts.append(item)
+        do {
+            try saveSession(store, text: "", drafts: [], questions: [], containsAttachments: false)
+            if !attachments.isEmpty { pendingAttachments[item.id] = attachments }
+            submitted = nil; text = ""; attachments = []; drafts = []; questions = []
+            needsOriginalAttachment = false; batchReceipts = []; errorMessage = nil
+            setStage(.input)
+        } catch {
+            pendingTexts.removeLast()
+            errorMessage = "未能暂存，待处理内容仍在窗口中。"
+        }
+    }
+
+    func returnToInput() {
+        guard !isGenerating, !writing else { return }
+        if stage != .review && !drafts.isEmpty { setStage(.review); return }
+        if sourceLocked { setReviewAside(); return }
+        if stage == .adjustment { errorMessage = nil }
+        if stage == .receipt { batchReceipts = []; errorMessage = nil }
+        setStage(.input)
+    }
+
+    func clearMissingAttachment() {
+        guard needsOriginalAttachment && stage == .input else { return }
+        needsOriginalAttachment = false
+        persistDraft(); resizePanel?()
+    }
+
+    private func pendingText(_ value: String, submitted: Date, background: Bool) -> PendingText {
+        PendingText(id: UUID(), text: value, submitted: submitted, timeZone: preferences.timeZone,
+                    calendarID: preferences.calendarID, providerID: activeConfig.id,
+                    credentialVersion: activeConfig.credentialVersion, reminderListID: preferences.reminderListID,
+                    useReminders: preferences.sendTasksToReminders, background: background)
+    }
+
+    func enqueueText() {
+        let value = nextText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let store, !value.isEmpty, value.count <= 20_000, stage == .analyzing, !isDemo else { return }
+        let item = pendingText(value, submitted: Date(), background: preferences.runInBackground)
+        pendingTexts.append(item)
+        nextText = ""
+        do {
+            try saveSession(store, text: text, drafts: drafts, questions: questions)
+            queuedPolicies[item.id] = capturePolicy
+            statusMessage = preferences.keepDraft ? "下一条已保存在本机，等待处理。" : "下一条已排队，退出应用后不保留。"
+            if preferences.runInBackground { hidePanel?() }
+        } catch {
+            pendingTexts.removeLast()
+            nextText = value
+            errorMessage = "排队失败，文字仍在输入框中。"
+        }
+    }
+
+    func takePending(_ id: UUID, automatic: Bool = false) {
+        guard let store, stage == .input, text.isEmpty, attachments.isEmpty, drafts.isEmpty, !needsOriginalAttachment, !writing, !isGenerating,
+              let index = pendingTexts.firstIndex(where: { $0.id == id }) else { return }
+        let item = pendingTexts[index]
+        if automatic {
+            guard queuedPolicies[id] == capturePolicy, item.background, item.drafts == nil, preferences.runInBackground,
+                  item.matches(preferences, config: activeConfig), !panelIsVisible(), inspectingBatchID == nil else { return }
+        }
+        let original = submitted, originalID = activeID
+        activeID = item.id
+        pendingTexts.remove(at: index)
+        submitted = item.submitted
+        do {
+            let pending = item.drafts ?? []
+            try saveSession(store, text: item.text, drafts: pending, questions: item.questions ?? [], containsAttachments: item.needsOriginalAttachment == true)
+            drafts = pending
+            questions = item.questions ?? []
+            attachments = pendingAttachments.removeValue(forKey: item.id) ?? []
+            needsOriginalAttachment = item.needsOriginalAttachment == true && attachments.isEmpty
+            queuedPolicies.removeValue(forKey: id)
+            text = item.text
+            errorMessage = nil
+            if !pending.isEmpty {
+                resolveTargets(); refreshConflicts(notify: false)
+                setStage(.review)
+            } else {
+                resizePanel?()
+                if automatic { analyze() }
+            }
+        } catch {
+            pendingTexts.insert(item, at: index)
+            submitted = original; activeID = originalID
+            reportFailure("暂时无法打开", "未能保存处理进度，原文仍在待处理列表。")
+        }
+    }
+
+    private func continueQueue() {
+        guard let next = pendingTexts.first(where: { queuedPolicies[$0.id] != nil && $0.background }) else { return }
+        Task { @MainActor [weak self] in self?.takePending(next.id, automatic: true) }
     }
     var updateWorkInProgress: Bool { isGenerating || writing || testing }
     func prepareForUpdateRestart() throws {
@@ -278,19 +588,36 @@ final class AppModel: ObservableObject {
         let completed = stage == .receipt && !batchReceipts.isEmpty && pending.isEmpty &&
             batchReceipts.allSatisfy { ["saved", "undone"].contains($0.status) && $0.warning == nil } && errorMessage == nil
         guard completed || attachments.isEmpty else { throw AppError("当前输入有尚未处理的附件，请先完成或清除这次输入，再安装更新。") }
-        guard completed || preferences.keepDraft || (text.isEmpty && pending.isEmpty) else {
+        guard pendingAttachments.isEmpty else { throw AppError("暂存的草稿仍带有附件，请先处理后再安装更新。") }
+        guard preferences.keepDraft || (nextText.isEmpty && pendingTexts.isEmpty && (completed || (text.isEmpty && pending.isEmpty))) else {
             throw AppError("当前有未完成的输入。请先处理，或开启“保留未完成的输入”，再安装更新。")
         }
         guard let store else { throw AppError("本机存储不可用，无法安全保存更新前的状态。") }
         try store.savePreferences(preferences)
-        if preferences.keepDraft && !completed { try store.saveDraft(.init(text: text, drafts: pending, questions: questions)) }
-        else { try store.clearDraft() }
+        try saveSession(store, text: completed ? "" : text, drafts: completed ? [] : pending, questions: completed ? [] : questions)
         if completed { text = ""; attachments = []; drafts = []; questions = [] }
     }
     func applyAppearance() {
         NSApp.appearance = preferences.appearance == "light" ? NSAppearance(named: .aqua) : preferences.appearance == "dark" ? NSAppearance(named: .darkAqua) : nil
     }
-    func setStage(_ newStage: CaptureStage) { if newStage == .input { editingID = nil }; stage = newStage; resizePanel?() }
+    func setStage(_ newStage: CaptureStage) {
+        if newStage == .history && (isGenerating || writing || editingID != nil || expandingEditor) { return }
+        if newStage == .input { editingID = nil }
+        if newStage == .review { refreshExpiredDayPartReminders() }
+        if newStage != .adjustment { adjustments = []; adjustmentID = nil }
+        stage = newStage
+        resizePanel?()
+    }
+    /// Relative dates use submission time. Whether an automatic alarm can still
+    /// fire must instead be checked against the actual review or write time.
+    private func refreshExpiredDayPartReminders() {
+        let now = Date()
+        for i in drafts.indices where drafts[i].event.dayPartReminder != nil {
+            var event = drafts[i].event
+            event.refreshDayPartReminder(now: now, preferences: preferences.timePreferences, onlyIfExpired: true)
+            if event != drafts[i].event { drafts[i].event = event }
+        }
+    }
     private func reportFailure(_ title: String, _ message: String) {
         errorMessage = stage == .review && ["发现日程冲突", "冲突已变化"].contains(title) ? nil : (message.isEmpty ? title : "\(title)：\(message)")
         activityLabel = title
@@ -305,8 +632,9 @@ final class AppModel: ObservableObject {
         diagnostics = []
     }
     private static func shouldFallbackToOCR(error: Error, config: ProviderConfig) -> Bool {
-        if let clientErr = error as? LLMClientError, let status = clientErr.diagnostic.httpStatus, [400, 415, 422].contains(status) {
-            return true
+        if let clientErr = error as? LLMClientError {
+            if clientErr.offline { return false }
+            if let status = clientErr.diagnostic.httpStatus, status >= 400 { return [400, 415, 422].contains(status) }
         }
         let msg = error.localizedDescription.lowercased()
         return msg.contains("image") || msg.contains("vision") || msg.contains("multimodal") || msg.contains("图片") || msg.contains("不支持")
@@ -326,7 +654,7 @@ final class AppModel: ObservableObject {
             }
         }
         do {
-            var res = try await extractWithDiag(workingInput, config, key, now, zone, reminder, usedOCR)
+            var res = try await extractWithDiag(workingInput, config, key, now, zone, reminder, usedOCR, preferences.timePreferences)
             if usedOCR {
                 res = appendOCRNote(to: res)
             }
@@ -341,7 +669,7 @@ final class AppModel: ObservableObject {
             var ocrInput = workingInput
             ocrInput.text = (ocrInput.text.isEmpty ? "" : ocrInput.text + "\n\n") + ocrText
             ocrInput.images = []
-            var res = try await extractWithDiag(ocrInput, config, key, now, zone, reminder, true)
+            var res = try await extractWithDiag(ocrInput, config, key, now, zone, reminder, true, preferences.timePreferences)
             res = appendOCRNote(to: res)
             return res
         }
@@ -361,15 +689,32 @@ final class AppModel: ObservableObject {
 
     func analyze() {
         guard canAnalyze else { return }
-        guard store != nil else { reportFailure("无法开始生成", "请先解决本机存储错误。"); return }
-        let config = activeConfig
+        guard let store else { reportFailure("无法开始生成", "请先解决本机存储错误。"); return }
+        if attachments.isEmpty, LocalNote.explicitContent(text) != nil { saveLocalNote(); return }
+        if submitted == nil { submitted = Date() }
+        do { try saveSession(store, text: text, drafts: drafts, questions: questions) }
+        catch { reportFailure("尚未提交", "本机保存失败，输入仍在窗口中。"); return }
+        if attachments.isEmpty, let command = FollowUp(text),
+           command.subject == nil || !command.candidates(in: receipts, now: Date()).isEmpty {
+            previewAdjustment(command)
+            return
+        }
+        let policy = capturePolicy
+        let config = policy.config
+        let inputText = text, files = attachments, now = submitted ?? Date(), zone = policy.timeZone, reminder = policy.reminder
+        let recovery = files.isEmpty ? LocalCapture.recover(inputText, now: now, timeZone: zone, defaultReminder: reminder,
+                                                            preferences: policy.timePreferences) : nil
         let key: String
         do { key = try readKey(config.id); guard !key.isEmpty else { throw AppError("先在设置中保存 API Key，再生成日程。") } }
-        catch { reportFailure("无法开始生成", error.localizedDescription); return }
+        catch {
+            if let recovery {
+                acceptExtraction(Extraction(events: [recovery]), policy: policy, now: now, store: store)
+            } else {
+                reportFailure("无法开始生成", error.localizedDescription)
+            }
+            return
+        }
         generation?.cancel(); let token = UUID(); revision = token
-        let inputText = text, files = attachments, now = Date(), zone = preferences.timeZone, reminder = preferences.reminderMinutes
-        let targetCalendar = preferences.calendarID, background = preferences.runInBackground
-        let automatic = background || !preferences.confirmBeforeAdding
         isGenerating = true; activityLabel = "正在生成日程…"
         errorMessage = nil; statusMessage = "正在准备输入…"; isDemo = false; setStage(.analyzing)
         generation = Task {
@@ -384,43 +729,40 @@ final class AppModel: ObservableObject {
                 try Task.checkCancellation()
                 guard revision == token else { return }
                 statusMessage = "\(config.name) 正在理解安排…"
-                let outcome = try await runExtractionWithOCRFallback(input: input, config: config, key: key, now: now, zone: zone, reminder: reminder)
+                let outcome: ExtractionResult
+                do {
+                    outcome = try await runExtractionWithOCRFallback(input: input, config: config, key: key, now: now, zone: zone, reminder: reminder)
+                } catch {
+                    try Task.checkCancellation()
+                    guard revision == token else { return }
+                    if recovery != nil { throw error }
+                    let providerError = error as? LLMClientError
+                    if let limited = providerError, limited.diagnostic.httpStatus == 429 {
+                        let delay = max(1, limited.retryAfter ?? 8)
+                        guard delay <= 60 else { throw limited }
+                        recordDiagnostic(limited.diagnostic)
+                        statusMessage = "服务繁忙，\(Int(ceil(delay))) 秒后再试一次。"
+                        try await waitForRetry(delay)
+                    } else if providerError?.offline == true || (error as? URLError)?.code == .notConnectedToInternet {
+                        if let providerError { recordDiagnostic(providerError.diagnostic) }
+                        statusMessage = "网络已断开，90 秒内恢复后再试一次。"
+                        guard await waitForConnection() else { throw error }
+                    } else { throw error }
+                    try Task.checkCancellation()
+                    guard revision == token else { return }
+                    guard policy == capturePolicy else {
+                        throw AppError("模型或目标日历已变化，请重新提交。")
+                    }
+                    statusMessage = "正在重新理解安排…"
+                    outcome = try await runExtractionWithOCRFallback(input: input, config: config, key: key, now: now, zone: zone, reminder: reminder)
+                }
                 try Task.checkCancellation(); guard revision == token else { return }
                 recordDiagnostic(outcome.diagnostic)
                 let result = outcome.extraction
-                drafts = result.events.map { makeDraft($0, calendarID: targetCalendar) }
-                resolveTargets()
-                questions = result.questions
-                isGenerating = false
-                refreshConflicts(notify: false); persistDraft()
-                guard !drafts.isEmpty else {
-                    setStage(.input)
-                    reportFailure("未生成可添加的日程", questions.isEmpty ? "没有识别到日程，可换个说法或直接按原文记为待办。" : questions.joined(separator: "\n"))
-                    return
-                }
-                if drafts.contains(where: { $0.intent.touchesExistingEvent }) {
-                    setStage(.review)
-                    reportFailure("需要你确认的改动", "这条消息要修改或取消日历中已有的日程，不会自动执行。请核对目标后确认。")
-                    return
-                }
-                if automatic && (background || !preferences.confirmBeforeAdding) {
-                    let missingCalendarAccess = drafts.contains(where: { !$0.usesReminders }) && !calendar.hasAccess
-                    let missingReminderAccess = drafts.contains(where: \.usesReminders) && !calendar.hasReminderAccess
-                    guard !missingCalendarAccess && !missingReminderAccess else {
-                        setStage(.review)
-                        reportFailure("需要授权才能自动添加", "请允许日历或提醒事项访问权限，草稿已保留。")
-                        return
-                    }
-                    guard DraftValidator.canAddAutomatically(drafts, questions: questions) else {
-                        setStage(.review)
-                        reportFailure("日程需要你处理", "部分日程缺少目标日历或格式有误，尚未自动添加。草稿已保留。")
-                        return
-                    }
-                    writeSelected(dismissWhenClean: background)
+                if result.events.isEmpty, let recovery {
+                    acceptExtraction(Extraction(events: [recovery]), policy: policy, now: now, store: store)
                 } else {
-                    setStage(.review)
-                    activityLabel = "\(drafts.count) 项日程待确认"
-                    if !panelIsVisible() { reportFailure("日程待确认", "已生成 \(drafts.count) 项日程，尚未添加。请检查后确认添加。") }
+                    acceptExtraction(result, policy: policy, now: now, store: store)
                 }
             } catch {
                 guard revision == token else { return }
@@ -431,6 +773,10 @@ final class AppModel: ObservableObject {
                                                      httpStatus: nil, usedFallbackParams: false, usedLocalOCR: false,
                                                      parsedEventCount: 0, rawResponseSnippet: "", errorMessage: error.localizedDescription))
                 }
+                if let recovery, !(error is CancellationError), (error as? URLError)?.code != .cancelled {
+                    acceptExtraction(Extraction(events: [recovery]), policy: policy, now: now, store: store)
+                    return
+                }
                 setStage(.input)
                 if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
                     reportFailure("日程生成失败", error.localizedDescription + "（输入已保留，也可按原文直接记为待办）")
@@ -438,6 +784,66 @@ final class AppModel: ObservableObject {
             }
         }
         if preferences.runInBackground { hidePanel?() }
+    }
+    /// Both local recovery and cloud extraction pass through the same durability and safety checks.
+    private func acceptExtraction(_ result: Extraction, policy: CapturePolicy, now: Date, store: LocalStore) {
+        let unchanged = policy == capturePolicy
+        let background = policy.background
+        let namedChange = attachments.isEmpty ? FollowUp(text)?.subject : nil
+        let automatic = namedChange == nil && (background || !policy.confirm) && (0..<3600).contains(Date().timeIntervalSince(now))
+        let targetCalendar = policy.calendarID
+        errorMessage = nil; isDemo = false
+        drafts = result.events.map { event in
+            var item = event
+            if let namedChange, result.events.count == 1, item.intent == .add {
+                item.action = EventAction.update.rawValue
+                item.targetTitle = item.title == "日程提醒" ? namedChange : item.title
+            }
+            return makeDraft(item, calendarID: targetCalendar)
+        }
+        detectRepeatedAdditions()
+        resolveTargets()
+        questions = result.questions
+        isGenerating = false
+        refreshConflicts(notify: false)
+        do { try saveSession(store, text: text, drafts: drafts, questions: questions) }
+        catch {
+            setStage(drafts.isEmpty ? .input : .review)
+            reportFailure("尚未写入", "本机未能保存草稿，安排仍在窗口中。")
+            return
+        }
+        guard !drafts.isEmpty else {
+            setStage(.input)
+            reportFailure("未生成可添加的日程", questions.isEmpty ? "没有识别到日程，可换个说法或直接按原文记为待办。" : questions.joined(separator: "\n"))
+            return
+        }
+        if drafts.contains(where: { $0.intent.touchesExistingEvent }) {
+            setStage(.review)
+            reportFailure("需要你确认的改动", "这条消息要修改或取消日历中已有的日程，不会自动执行。请核对目标后确认。")
+            return
+        }
+        if automatic && unchanged {
+            // Changes and cancellations were already routed to review as a unit.
+            // Independent additions may proceed even if a sibling needs attention.
+            let ready = Set(drafts.filter {
+                ($0.usesReminders ? calendar.hasReminderAccess : calendar.hasAccess)
+                    && DraftValidator.canAddAutomatically([$0], questions: [])
+            }.map(\.id))
+            guard !ready.isEmpty else {
+                setStage(.review)
+                let missingAccess = drafts.contains { $0.usesReminders ? !calendar.hasReminderAccess : !calendar.hasAccess }
+                let reason = drafts.compactMap(\.duplicateReason).first ?? drafts.compactMap(\.event.timeConcern).first ?? drafts.flatMap { DraftValidator.errors($0) }.first ?? "时间可能已经过去，请看一下原文和日期。"
+                reportFailure("尚未写入", missingAccess ? "请允许访问所选日历或提醒事项清单。" : reason)
+                return
+            }
+            for i in drafts.indices { drafts[i].selected = ready.contains(drafts[i].id) }
+            writeSelected(dismissWhenClean: background, automatic: true)
+        } else {
+            setStage(.review)
+            activityLabel = "\(drafts.count) 项日程待确认"
+            if !unchanged { errorMessage = "生成期间设置有变化，请核对时间和目标后确认。" }
+            if !panelIsVisible() { reportFailure("日程待确认", "已生成 \(drafts.count) 项日程，尚未添加。请检查后确认添加。") }
+        }
     }
     func cancelAnalysis() {
         generation?.cancel(); revision = UUID(); isGenerating = false; activityLabel = "已取消生成"
@@ -470,7 +876,16 @@ final class AppModel: ObservableObject {
             do {
                 let context: String
                 if let original {
-                    let json = String(decoding: try JSONEncoder().encode(original.event), as: UTF8.self)
+                    var shared = original.event
+                    if shared.dayPartReminder != nil {
+                        shared.dayPartReminder = nil
+                        shared.reminderMinutes = nil
+                    }
+                    shared.inferredSlot = nil
+                    shared.inferredStartLocal = nil
+                    shared.timingNote = nil
+                    shared.timeConcern = nil
+                    let json = String(decoding: try JSONEncoder().encode(shared), as: UTF8.self)
                     context = "只修改以下一条待添加草稿，保留未提及的已有字段。根据补充调整对应时间或属性。输出修改后的唯一一条日程。\n当前草稿：\n" + json
                 } else { context = "根据原始输入及补充生成日程。\n原始输入：\n" + sourceText }
                 let inputText = context + "\n用户补充（优先于原始安排）：\n" + answer
@@ -504,13 +919,15 @@ final class AppModel: ObservableObject {
         }
     }
     func addAttachments(_ urls: [URL]) {
+        guard stage == .input, !sourceLocked else { return }
         inputChanged()
         for url in urls {
             guard attachments.count < 5 else { errorMessage = "一次最多添加 5 个附件。"; break }
             do { attachments.append(try AttachmentProcessor.load(url: url)) }
             catch { errorMessage = error.localizedDescription }
         }
-        resizePanel?()
+        if !attachments.isEmpty { needsOriginalAttachment = false }
+        persistDraft(); resizePanel?()
     }
     /// Applies a relative timeframe locally: no model call, same resolver the extraction path uses.
     func applyQuickTime(_ window: DueWindow, to id: UUID) {
@@ -520,7 +937,8 @@ final class AppModel: ObservableObject {
         event.allDay = false; event.startLocal = nil; event.endLocal = nil; event.timingNote = nil
         event.timeZone = TimeZone(identifier: event.timeZone) == nil ? preferences.timeZone : event.timeZone
         event.dueDay = window.day?.rawValue; event.dayPart = window.part?.rawValue
-        let resolved = TimingResolver.apply(to: event, now: Date(), fallbackTimeZone: preferences.timeZone)
+        let resolved = TimingResolver.apply(to: event, now: Date(), fallbackTimeZone: preferences.timeZone,
+                                            preferences: preferences.timePreferences, useSource: false)
         guard resolved.startLocal != nil else { errorMessage = "无法换算“\(window.label)”，请手动填写时间。"; return }
         drafts[index].event = resolved
         drafts[index].reviewed = false; drafts[index].conflictAcknowledged = false
@@ -528,14 +946,65 @@ final class AppModel: ObservableObject {
         refreshConflicts(notify: false); persistDraft(); resizePanel?()
         activityLabel = "已按“\(window.label)”设定提醒，请确认"
     }
+    var inputAction: String {
+        guard canSaveNote else { return "生成日程" }
+        if LocalNote.explicitContent(text) != nil { return "存为小记" }
+        if FollowUp(text) != nil { return "调整安排" }
+        return "生成日程"
+    }
+
+    private func previewAdjustment(_ command: FollowUp) {
+        let now = Date()
+        let candidates = command.candidates(in: receipts, now: now)
+        guard !candidates.isEmpty else {
+            reportFailure("没有找到刚才的安排", "可从近期记录核对原安排。本次没有新增或修改日程。")
+            return
+        }
+        adjustments = candidates.map { receipt in
+            do {
+                let target = try command.applying(to: receipt.draft.event, now: submitted ?? now, preferences: preferences.timePreferences)
+                return AdjustmentPreview(receipt: receipt, proposed: target, problem: nil)
+            } catch {
+                return AdjustmentPreview(receipt: receipt, proposed: nil, problem: error.localizedDescription)
+            }
+        }
+        adjustmentID = adjustments.count == 1 ? adjustments.first?.id : nil
+        errorMessage = nil
+        activityLabel = "有一项调整待确认"
+        setStage(.adjustment)
+        if !panelIsVisible() { presentFailure?("待确认调整", "请确认要修改的原安排。") }
+    }
+
+    func confirmAdjustment() {
+        guard stage == .adjustment, !isGenerating, !writing, let id = adjustmentID,
+              let preview = adjustments.first(where: { $0.id == id }),
+              let target = preview.proposed, let start = target.startLocal else { return }
+        let requestID = activeID
+        rescheduleReceipt(preview.receipt, startLocal: start, endLocal: target.endLocal, allDay: target.allDay,
+                          timingNote: "已按你的补充调整原安排。", edited: target, requestID: requestID)
+        guard let result = receipts.first(where: { $0.adjustmentRequestID == requestID }) else { return }
+        batchReceipts = [result]
+        text = ""; submitted = nil; activeID = UUID(); questions = []
+        persistDraft()
+        setStage(.receipt)
+    }
+
     /// Adjusts an already-written receipt in place using a local quick window.
     func adjustSavedReceipt(_ receipt: OperationReceipt, by window: DueWindow) {
         guard !writing, !isGenerating else { return }
         let zone = TimeZone(identifier: receipt.draft.event.timeZone) == nil ? preferences.timeZone : receipt.draft.event.timeZone
-        guard let resolved = try? window.resolve(now: Date(), timeZone: zone) else {
+        let minute = window.part.map { preferences.timePreferences.minutes(for: TimeSlot.slot(for: $0)) }
+        guard let resolved = try? window.resolve(now: Date(), timeZone: zone, minuteOfDay: minute) else {
             errorMessage = "无法换算“\(window.label)”。"; return
         }
-        rescheduleReceipt(receipt, startLocal: resolved.startLocal, endLocal: nil, allDay: false, timingNote: resolved.note)
+        var end: String?
+        let event = receipt.draft.event
+        if !event.allDay, !event.isPointReminder, let original = try? Temporal.interval(event),
+           let start = try? Temporal.parse(resolved.startLocal, timeZone: zone, allDay: false) {
+            end = Temporal.format(start.addingTimeInterval(original.duration), timeZone: zone)
+        }
+        rescheduleReceipt(receipt, startLocal: resolved.startLocal, endLocal: end, allDay: false,
+                          timingNote: "已调到 \(ExtractedEvent.shortTime(resolved.startLocal))。", part: window.part)
     }
     /// Shifts an already-written receipt forward by `minutes` while keeping its duration when timed.
     func shiftSavedReceipt(_ receipt: OperationReceipt, minutes: Int) {
@@ -566,7 +1035,7 @@ final class AppModel: ObservableObject {
         rescheduleReceipt(receipt, startLocal: newStartLocal, endLocal: newEndLocal, allDay: false, timingNote: "已顺延 \(label)。")
     }
     /// Updates an already-written receipt in place with an explicit user-picked start/end time.
-    func updateSavedReceiptTime(_ receipt: OperationReceipt, start: Date, end: Date?, allDay: Bool) {
+    func updateSavedReceiptTime(_ receipt: OperationReceipt, start: Date, end: Date?, allDay: Bool, edited: ExtractedEvent? = nil) {
         guard !writing, !isGenerating else { return }
         let event = receipt.draft.event
         let zone = TimeZone(identifier: event.timeZone) == nil ? preferences.timeZone : event.timeZone
@@ -584,19 +1053,60 @@ final class AppModel: ObservableObject {
         } else {
             endLocal = nil
         }
-        rescheduleReceipt(receipt, startLocal: startLocal, endLocal: endLocal, allDay: allDay, timingNote: "已手动调整时间。")
+        rescheduleReceipt(receipt, startLocal: startLocal, endLocal: endLocal, allDay: allDay, timingNote: "已手动调整时间。", edited: edited, manual: true)
     }
-    private func rescheduleReceipt(_ receipt: OperationReceipt, startLocal: String, endLocal: String?, allDay: Bool, timingNote: String?) {
-        guard !writing, !isGenerating, let store else { return }
+    private func rescheduleReceipt(_ receipt: OperationReceipt, startLocal: String, endLocal: String?, allDay: Bool, timingNote: String?, edited: ExtractedEvent? = nil, manual: Bool = false, requestID: UUID? = nil, part: DayPart? = nil) {
+        guard !writing, !isGenerating, let store, eligibleForChange(receipt) else { return }
         writing = true
         defer { writing = false }
         do {
-            var updated = try calendar.reschedule(receipt, startLocal: startLocal, endLocal: endLocal, allDay: allDay, allDayReminder: preferences.allDayReminder)
+            var target = receipt.draft
+            target.event.startLocal = startLocal; target.event.endLocal = endLocal; target.event.allDay = allDay
+            if let edited {
+                target.event.plannedLocal = edited.plannedLocal
+                target.event.remindAtLocal = edited.remindAtLocal
+                target.event.reminderMinutes = edited.reminderMinutes
+                target.event.extraReminderMinutes = edited.extraReminderMinutes
+                target.event.explicitReminder = edited.explicitReminder
+                target.event.dayPartReminder = edited.dayPartReminder
+            }
+            target.event.refreshDayPartReminder(now: Date(), preferences: preferences.timePreferences, part: part)
+            if (!manual && receipt.draft.event.startLocal != startLocal) || receipt.draft.event.allDay != allDay || receipt.draft.event.startLocal?.prefix(10) != startLocal.prefix(10) {
+                target.event.inferredSlot = nil
+                target.event.inferredStartLocal = nil
+            }
+            if let problem = DraftValidator.errors(target).first { throw AppError(problem) }
+            var pending = receipt
+            pending.status = "rescheduling"
+            pending.pendingEvent = target.event
+            if let requestID { pending.adjustmentRequestID = requestID }
+            pending.message = "上一次调整可能中断，请核对系统中的时间和提醒。"
+            try store.record(pending)
+            var updated: OperationReceipt
+            do {
+                updated = try calendar.reschedule(receipt, event: target.event, allDayReminder: preferences.allDayReminder)
+            } catch let rejection as CalendarRejection {
+                // Local validation rejected the edit before the calendar was touched.
+                try store.record(receipt)
+                throw AppError(rejection.message)
+            } catch {
+                pending.message = "调整结果未确认，请先在系统中核对。\(error.localizedDescription)"
+                updateReceipt(pending)
+                try store.record(pending)
+                throw AppError(pending.message)
+            }
+            if let requestID { updated.adjustmentRequestID = requestID }
             updated.draft.event.timingNote = timingNote
             updated.draft.conflicts = preferences.checkConflicts ? ((try? calendar.conflicts(for: updated.draft)) ?? []) : []
-            try store.record(updated)
+            do { try store.record(updated) }
+            catch {
+                updateReceipt(pending)
+                throw AppError("已调整时间，但本机记录未更新。请在系统中核对，勿重复操作。")
+            }
             updateReceipt(updated)
+            scheduleReadBack(updated)
             errorMessage = nil
+            if manual, receipt.draft.event.startLocal != startLocal { recordCorrection(updated) }
             activityLabel = "已调整：\(updated.draft.event.title) · \(Self.briefWhen(updated.draft.event))"
             resizePanel?()
         } catch {
@@ -606,7 +1116,7 @@ final class AppModel: ObservableObject {
     /// Fallback when the model fails or returns empty: saves the raw input locally as an ASAP task.
     func saveRawTextFallback() {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !writing, !isGenerating else { return }
+        guard !trimmed.isEmpty, !writing, !isGenerating, stage == .input, drafts.isEmpty, !needsOriginalAttachment, attachments.isEmpty else { return }
         let firstLine = trimmed.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = firstLine.isEmpty ? "待办提醒" : String(firstLine.prefix(24))
         var event = ExtractedEvent(
@@ -623,12 +1133,20 @@ final class AppModel: ObservableObject {
             kind: "task",
             dueDay: "asap"
         )
-        event = TimingResolver.apply(to: event, now: Date(), fallbackTimeZone: preferences.timeZone)
+        event = TimingResolver.apply(to: event, now: submitted ?? Date(), fallbackTimeZone: preferences.timeZone, preferences: preferences.timePreferences)
         let draft = makeDraft(event, calendarID: preferences.calendarID)
         drafts = [draft]
         questions = []
         errorMessage = nil
         refreshConflicts(notify: false)
+        detectRepeatedAdditions()
+        if draft.intent.touchesExistingEvent || drafts.first?.duplicateReason != nil || event.timeConcern != nil ||
+            !DraftValidator.canAddAutomatically([draft], questions: []) {
+            resolveTargets()
+            setStage(.review)
+            persistDraft()
+            return
+        }
         let needsCalendar = !draft.usesReminders && !calendar.hasAccess
         let needsReminder = draft.usesReminders && !calendar.hasReminderAccess
         if needsCalendar { authorizeCalendar(); setStage(.review); return }
@@ -646,10 +1164,39 @@ final class AppModel: ObservableObject {
         preferences.sendTasksToReminders && remindersAuthorized && !(preferences.reminderListID ?? "").isEmpty
     }
     private func makeDraft(_ event: ExtractedEvent, calendarID: String) -> Draft {
-        guard event.isTask, remindersDestinationReady, let list = preferences.reminderListID else {
+        guard event.intent == .add, event.isTask, remindersDestinationReady, let list = preferences.reminderListID else {
             return Draft(event: event, calendarID: calendarID)
         }
         return Draft(event: event, calendarID: list, toReminders: true)
+    }
+    /// Durable IDs prevent replay of a draft. This second check catches re-pasted text
+    /// and repeated rows returned as different drafts by the provider.
+    func detectRepeatedAdditions() {
+        func sameItem(_ a: Draft, _ b: Draft) -> Bool {
+            guard a.intent == .add, b.intent == .add, a.usesReminders == b.usesReminders,
+                  a.calendarID == b.calendarID, let start = a.event.startLocal,
+                  start == b.event.startLocal, a.event.timeZone == b.event.timeZone else { return false }
+            return a.event.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(b.event.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+        }
+        for index in drafts.indices {
+            let draft = drafts[index]
+            if let receipt = receipts.first(where: { record in
+                guard !["failed", "undone"].contains(record.status) else { return false }
+                if sameItem(draft, record.draft) { return true }
+                guard let pending = record.pendingEvent else { return false }
+                var proposed = record.draft; proposed.event = pending
+                return sameItem(draft, proposed)
+            }) {
+                drafts[index].duplicateReason = receipt.status == "saved"
+                    ? "近期记录里已经有同名、同一时间的安排。"
+                    : "上次同名、同一时间的写入结果还没有核实，请先检查近期记录。"
+            } else if drafts[..<index].contains(where: { $0.selected && sameItem(draft, $0) }) {
+                drafts[index].duplicateReason = "本次输入里有两条相同时间、相同标题的安排。"
+            } else {
+                drafts[index].duplicateReason = nil
+            }
+        }
     }
     func setDestination(_ toReminders: Bool, for id: UUID) {
         guard !isDemo, !writing, !isGenerating, let index = drafts.firstIndex(where: { $0.id == id }) else { return }
@@ -676,8 +1223,10 @@ final class AppModel: ObservableObject {
         }
     }
     func addPastedImage(_ data: Data) {
+        guard stage == .input, !sourceLocked else { return }
         guard attachments.count < 5, data.count <= 20 * 1024 * 1024 else { errorMessage = "图片超过 20 MB 或附件超过 5 个。"; return }
-        inputChanged(); attachments.append(.init(name: "粘贴的图片", data: data, kind: "image")); resizePanel?()
+        attachments.append(.init(name: "粘贴的图片", data: data, kind: "image"))
+        needsOriginalAttachment = false; inputChanged(); resizePanel?()
     }
     func chooseFiles() {
         let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
@@ -763,6 +1312,7 @@ final class AppModel: ObservableObject {
         questions = []; setStage(.review)
     }
     func resetInput() {
+        submitted = nil; needsOriginalAttachment = false; activeID = UUID()
         generation?.cancel(); revision = UUID(); isGenerating = false; activityLabel = "准备就绪"; text = ""; attachments = []; drafts = []; questions = []; editingID = nil
         batchReceipts = []; isDemo = false; errorMessage = nil; setStage(.input); persistDraft()
     }
@@ -788,9 +1338,24 @@ final class AppModel: ObservableObject {
         return "已添加 \(saved.count) 项日程"
     }
 
-    func writeSelected(dismissWhenClean: Bool = true) {
+    func openReceipt(_ batchID: UUID) -> Bool {
+        let items = receipts.filter { $0.batchID == batchID }
+        guard !items.isEmpty else { return false }
+        guard stage == .input, !writing, !isGenerating, drafts.isEmpty, text.isEmpty, attachments.isEmpty,
+              nextText.isEmpty, !needsOriginalAttachment else {
+            // The next queued request may already be running when a user clicks an earlier notice.
+            inspectingBatchID = batchID
+            return true
+        }
+        batchReceipts = items.reversed()
+        setStage(.receipt)
+        return true
+    }
+
+    func writeSelected(dismissWhenClean: Bool = true, automatic: Bool = false) {
         guard canWrite else { reportFailure("日程尚未处理", "请补全日程并核对时间后再确认。"); return }
         guard let store else { reportFailure("日程处理失败", "本机存储不可用，草稿仍保留在窗口中。"); return }
+        refreshExpiredDayPartReminders()
         let selected = selectedDrafts
         let needsCalendar = selected.contains { !$0.usesReminders }
         let needsReminders = selected.contains { $0.usesReminders }
@@ -802,6 +1367,13 @@ final class AppModel: ObservableObject {
         }
         refreshConflicts(notify: false)
         guard canWrite else { reportFailure("发现日程冲突", "日历发生变化，请重新核对冲突。"); return }
+        // Persist IDs even for manual entries and raw-text fallbacks before starting the journal.
+        do { try saveSession(store, text: text, drafts: drafts, questions: questions) }
+        catch {
+            setStage(.review)
+            reportFailure("尚未写入", "无法在本机保存草稿，安排仍在窗口中。")
+            return
+        }
         let batchID = UUID()
         let intents = Set(selected.map(\.intent))
         let verb = intents == [.cancel] ? "取消" : intents == [.update] ? "改期" : "添加"
@@ -809,20 +1381,43 @@ final class AppModel: ObservableObject {
         defer {
             writing = false
             let saved = batchReceipts.filter { $0.status == "saved" }.count
-            let hasFailureOrWarning = errorMessage != nil || batchReceipts.contains(where: { $0.status != "saved" || $0.warning != nil }) || saved != selected.count
+            let warning = batchReceipts.compactMap(\.warning).first
+            let incomplete = errorMessage != nil || saved != selected.count
+            let pending = drafts.count - selected.count
             let hasBackgroundConflicts = dismissWhenClean && selected.contains(where: { !$0.conflicts.isEmpty }) && intents == [.add] && stage != .review
-            if hasFailureOrWarning {
+            if incomplete {
+                // Journaled operations are never actionable drafts, even if their outcome is unknown.
+                let consumed = Set(batchReceipts.filter { $0.status != "failed" }.map { $0.draft.id })
+                drafts = Self.remaining(drafts, removing: consumed)
+                for i in drafts.indices where automatic { drafts[i].selected = true }
+                if drafts.isEmpty && !batchReceipts.isEmpty {
+                    text = ""; attachments = []; questions = []; submitted = nil; needsOriginalAttachment = false
+                }
                 persistDraft(); setStage(.receipt)
-                let detail = errorMessage ?? batchReceipts.compactMap(\.warning).first ?? batchReceipts.first(where: { $0.status != "saved" })?.message ?? "部分日程尚未完成。"
-                reportFailure("日程\(verb)未全部完成", "已完成 \(saved)/\(selected.count) 项。\n\(detail)\n请在结果或近期记录中核对，不会自动重试。")
+                let detail = errorMessage ?? batchReceipts.first(where: { $0.status != "saved" })?.message ?? "部分日程尚未完成。"
+                let uncertain = batchReceipts.filter { ["prepared", "uncertain"].contains($0.status) }.count
+                let failed = batchReceipts.filter { $0.status == "failed" }.count
+                let title = uncertain > 0 ? "有 \(uncertain) 项写入结果待核对" : failed > 0 ? "有 \(failed) 项尚未写入" : "操作记录需要检查"
+                let guidance = failed > 0 && uncertain == 0 ? "可以继续处理未写入的草稿。" : "请勿重复提交。"
+                reportFailure(title, "已完成 \(saved)/\(selected.count) 项。\n\(detail)\n\(guidance)")
             } else {
                 activityLabel = intents == [.add] ? Self.summaryLabel(for: batchReceipts) : "已\(verb) \(saved) 项日程"
-                let shouldHide = dismissWhenClean && !hasBackgroundConflicts
+                let shouldHide = dismissWhenClean && !hasBackgroundConflicts && warning == nil && !(automatic && pending > 0) && nextText.isEmpty
+                let notice = WriteNotice(batchReceipts)
                 do {
                     try finishDraftOperation(removing: Set(selected.map(\.id)), hideAfter: shouldHide)
-                    if hasBackgroundConflicts {
+                    if automatic && pending > 0 {
+                        for i in drafts.indices { drafts[i].selected = true }
+                        persistDraft()
+                        reportFailure("已添加 \(saved) 项，另有 \(pending) 项待处理", "已写入的安排无需重新提交。")
+                    } else if let warning {
+                        reportFailure("已写入，提醒有变化", warning)
+                    } else if hasBackgroundConflicts {
                         reportFailure("已添加（存在时间冲突）", "新日程已写入，但与已有安排时间重叠。可在此直接改时间或撤销。")
+                    } else if automatic && shouldHide && preferences.showBackgroundReceipt, let notice {
+                        presentSuccess?(notice)
                     }
+                    if automatic && shouldHide && nextText.isEmpty { continueQueue() }
                 } catch {
                     setStage(.receipt)
                     reportFailure("日程已\(verb)，输入清理失败", error.localizedDescription + "\n改动已写入，请勿重复操作。")
@@ -838,27 +1433,73 @@ final class AppModel: ObservableObject {
             catch { errorMessage = error.localizedDescription; break }
             // A durable prepared record exists before calling EventKit. Unknown outcomes are never retried.
             do { receipt = try calendar.save(receipt, allDayReminder: preferences.allDayReminder) }
+            catch let rejected as CalendarRejection { receipt.status = "failed"; receipt.message = "尚未写入：\(rejected.message)" }
             catch { receipt.status = "uncertain"; receipt.message = "保存结果需核对：\(error.localizedDescription)" }
             do { try store.record(receipt) }
             catch { errorMessage = error.localizedDescription }
             receipts.insert(receipt, at: 0); batchReceipts.append(receipt)
-            if let index = drafts.firstIndex(where: { $0.id == draft.id }) { drafts[index].selected = false }
+            if errorMessage == nil {
+                scheduleReadBack(receipt)
+                if !automatic { recordCorrection(receipt) }
+            }
+            if let index = drafts.firstIndex(where: { $0.id == draft.id }) { drafts[index].selected = receipt.status == "failed" }
             if errorMessage != nil { break }
         }
     }
-    func reconcile(_ receipt: OperationReceipt) {
-        guard let store else { return }
-        do { let updated = try calendar.reconcile(receipt); try store.record(updated); updateReceipt(updated) }
-        catch { errorMessage = error.localizedDescription }
+    private func scheduleReadBack(_ receipt: OperationReceipt) {
+        guard receipt.draft.intent == .add, ["prepared", "uncertain"].contains(receipt.status) || (receipt.status == "saved" && receipt.readBack == false) else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, let latest = self.receipts.first(where: { $0.id == receipt.id }),
+                  latest.status == receipt.status, latest.readBack != true else { return }
+            await self.reconcile(latest, automatic: true)
+        }
     }
+
+    func reconcile(_ receipt: OperationReceipt, automatic: Bool = false) async {
+        guard let store, receipt.draft.intent == .add,
+              let current = receipts.first(where: { $0.id == receipt.id }),
+              ["prepared", "uncertain"].contains(current.status) || (current.status == "saved" && current.readBack == false) else { return }
+        guard verifyingIDs.insert(current.id).inserted else { return }
+        defer { verifyingIDs.remove(current.id) }
+        do {
+            let updated = try await calendar.reconcile(current)
+            // An asynchronous read can finish after the user adjusted or undid the item.
+            guard let latest = receipts.first(where: { $0.id == current.id }),
+                  latest.status == current.status, latest.fingerprint == current.fingerprint,
+                  latest.draft == current.draft else { return }
+            try store.record(updated)
+            updateReceipt(updated)
+            if !automatic && updated.readBack != true && current.status == "saved" {
+                errorMessage = "系统已保存，暂时无法唯一读回。请在系统中核对，无需重新提交。"
+                resizePanel?()
+            }
+            if current.status != "saved" && updated.status == "saved" && stage == .receipt && batchReceipts.contains(where: { $0.id == current.id }) {
+                let pending = batchReceipts.filter { ["uncertain", "prepared"].contains($0.status) }.count
+                activityLabel = pending == 0 ? "已核对写入" : "另有 \(pending) 项待核对"
+                errorMessage = pending > 0 ? activityLabel : drafts.isEmpty ? nil : "另有 \(drafts.count) 项尚未写入。"
+                resizePanel?()
+            }
+        } catch { if !automatic { errorMessage = error.localizedDescription } }
+    }
+    private func eligibleForChange(_ receipt: OperationReceipt) -> Bool {
+        guard let current = receipts.first(where: { $0.id == receipt.id }), current.status == "saved",
+              receipt.status == "saved", current.draft == receipt.draft, current.fingerprint == receipt.fingerprint else {
+            errorMessage = "这项记录已变化，未重复操作。请查看最新结果。"
+            return false
+        }
+        return true
+    }
+
     func undo(_ receipt: OperationReceipt) {
-        guard let store else { return }
+        guard !writing, !isGenerating, let store, eligibleForChange(receipt) else { return }
         do {
             var prepared = receipt; prepared.status = "undoing"; try store.record(prepared)
             do {
                 let updated = try calendar.undo(receipt)
                 try store.record(updated)
                 updateReceipt(updated)
+                changeTimePreferences { $0.removeObservation(id: receipt.id) }
                 activityLabel = "已撤销：\(receipt.draft.event.title)"
             } catch {
                 prepared.message = "撤销未完成，请在系统日历核对：\(error.localizedDescription)"

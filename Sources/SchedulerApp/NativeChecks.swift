@@ -17,6 +17,18 @@ enum NativeChecks {
             let manual = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEOpenApplication), targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
             return AppDelegate.isBackgroundLaunch(login) && !AppDelegate.isBackgroundLaunch(manual) && !AppDelegate.isBackgroundLaunch(nil)
         }
+        check("write notice is nonactivating and never takes the keyboard") {
+            let panel = WriteNoticePanel()
+            return panel.styleMask.contains(.nonactivatingPanel) && !panel.canBecomeKey && !panel.canBecomeMain
+        }
+        check("mixed destination notice counts only successful items from its batch") {
+            let id = UUID()
+            let event = OperationReceipt(batchID: id, draft: Draft(event: .init(), calendarID: "fixture"), status: "saved")
+            var task = OperationReceipt(batchID: id, draft: Draft(event: .init(), calendarID: "list", toReminders: true), status: "saved")
+            let mixed = WriteNotice([event,task])
+            task.status = "uncertain"
+            return mixed?.detail == "日历 1 项 · 提醒事项 1 项" && WriteNotice([event,task]) == nil
+        }
         let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("dist/validation/native-fixtures", isDirectory: true)
         func returnKey(_ flags: NSEvent.ModifierFlags = []) -> NSEvent {
             NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
@@ -65,6 +77,20 @@ enum NativeChecks {
         let batch = UUID()
         let draft = Draft(event: .init(title: "Synthetic native check", startLocal: "2030-06-18T14:00:00", endLocal: "2030-06-18T15:00:00", timeZone: "Asia/Shanghai"), calendarID: "test-not-a-real-calendar")
         var receipt = OperationReceipt(batchID: batch, draft: draft)
+        check("one marker recovers a missing reminder ID without giving unsafe undo rights") {
+            var pending = receipt
+            pending.draft.toReminders = true
+            let recovered = CalendarRepository.readBackResult(pending, matchingIDs: ["recovered"])
+            return recovered.status == "saved" && recovered.eventID == "recovered" && recovered.readBack == true && recovered.fingerprint == nil
+        }
+        check("absent or duplicate marker never proves a pending write") {
+            [[], ["a", "b"]].allSatisfy { CalendarRepository.readBackResult(receipt, matchingIDs: $0).status == "uncertain" }
+        }
+        check("readback delay cannot invalidate a successful commit") {
+            var saved = receipt; saved.status = "saved"; saved.readBack = false
+            let verified = CalendarRepository.readBackResult(saved, matchingIDs: [])
+            return verified.status == "saved" && verified.readBack == false
+        }
         check("durable prepared record survives reopen") {
             do { let store = try LocalStore(directory: directory); try store.record(receipt) }
             let reopened = try LocalStore(directory: directory)
@@ -290,6 +316,60 @@ enum NativeChecks {
             let interval = try Temporal.interval(event)
             CalendarRepository.applyTime(interval: interval, allDay: false, timeZone: "Asia/Shanghai", to: ekEvent)
             return !ekEvent.isAllDay && ekEvent.startDate == interval.start && ekEvent.endDate == interval.end
+        }
+        check("an afternoon visit creates exactly one 09:00 EventKit alarm without moving the 15:00 start") {
+            let zone = "Asia/Shanghai"
+            let reference = try Temporal.parse("2035-06-17T18:00:00", timeZone: zone, allDay: false)
+            guard let visit = LocalCapture.recover("明天下午去医院", now: reference, timeZone: zone, defaultReminder: 15) else { return false }
+            let start = try Temporal.interval(visit).start
+            let expected = try Temporal.parse("2035-06-18T09:00:00", timeZone: zone, allDay: false)
+            let alarms = try CalendarRepository.alarms(visit, start: start, allDayReminder: .init(), absolute: false)
+            let reminderAlarms = try CalendarRepository.alarms(visit, start: start, allDayReminder: .init(), absolute: true)
+            return visit.startLocal == "2035-06-18T15:00:00" && alarms.count == 1 && alarms[0].absoluteDate == nil
+                && start.addingTimeInterval(alarms[0].relativeOffset) == expected
+                && reminderAlarms.count == 1 && reminderAlarms.first?.absoluteDate == expected
+        }
+        let report = ExtractedEvent(title: "交报告", startLocal: "2035-06-18T17:00:00", timeZone: "Asia/Shanghai",
+                                    notes: "提交前检查附件", reminderMinutes: nil, kind: "task", isDeadline: true,
+                                    plannedLocal: "2035-06-17T20:30:00", remindAtLocal: "2035-06-17T19:00:00")
+        check("independent task plan and due components are written with the item's zone") {
+            let reminder = EKReminder(eventStore: EKEventStore())
+            try CalendarRepository.applyReminderTime(report, start: Temporal.interval(report).start, to: reminder)
+            let plan = reminder.startDateComponents, due = reminder.dueDateComponents
+            return plan?.day == 17 && plan?.hour == 20 && plan?.minute == 30
+                && due?.day == 18 && due?.hour == 17 && due?.minute == 0 && due?.timeZone?.identifier == report.timeZone
+        }
+        check("removing a plan leaves the due date intact") {
+            let reminder = EKReminder(eventStore: EKEventStore())
+            let start = try Temporal.interval(report).start
+            try CalendarRepository.applyReminderTime(report, start: start, to: reminder)
+            var cleared = report; cleared.plannedLocal = nil
+            try CalendarRepository.applyReminderTime(cleared, start: start, to: reminder)
+            return reminder.startDateComponents == nil && reminder.dueDateComponents?.day == 18
+        }
+        check("calendar fallback preserves notes, plan and marker as one item") {
+            let note = CalendarRepository.calendarNotes(report, marker: "[fixture]")
+            return note == "提交前检查附件\n\n计划 2035-06-17 20:30\n\n[fixture]"
+        }
+        check("fixed alarms survive due date changes, relative alarms move with the anchor") {
+            let start = try Temporal.interval(report).start
+            var mixed = report; mixed.reminderMinutes = 60
+            let first = try CalendarRepository.alarms(mixed, start: start, allDayReminder: .init(), absolute: true)
+            let second = try CalendarRepository.alarms(mixed, start: start.addingTimeInterval(7200), allDayReminder: .init(), absolute: true)
+            let event = try CalendarRepository.alarms(mixed, start: start, allDayReminder: .init(), absolute: false)
+            return first.count == 2 && second.count == 2 && event.count == 2 && first[0].absoluteDate == second[0].absoluteDate
+                && first[1].absoluteDate == start.addingTimeInterval(-3600) && second[1].absoluteDate == start.addingTimeInterval(3600)
+                && event[0].absoluteDate == first[0].absoluteDate && event[1].relativeOffset == -3600
+        }
+        check("overlapping relative and absolute reminders ring only once") {
+            let start = try Temporal.interval(report).start
+            var mixed = report; mixed.reminderMinutes = 22 * 60
+            return try CalendarRepository.alarms(mixed, start: start, allDayReminder: .init(), absolute: true).count == 1
+                && CalendarRepository.alarms(mixed, start: start, allDayReminder: .init(), absolute: false).count == 1
+        }
+        check("explicit all-day silence never resurrects a configured alarm") {
+            var silent = report; silent.allDay = true; silent.explicitReminder = true; silent.remindAtLocal = nil
+            return try CalendarRepository.alarms(silent, start: Temporal.interval(report).start, allDayReminder: .init(), absolute: false).isEmpty
         }
         print("\n\(passed) native checks passed, \(failed) failed. Synthetic local fixtures only; no Keychain, model calls or EventKit access.")
         return failed == 0 ? 0 : 1

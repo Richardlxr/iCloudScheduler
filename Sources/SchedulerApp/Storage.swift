@@ -3,11 +3,63 @@ import Security
 import SQLite3
 import SchedulerCore
 
+/// Only text is restorable. Never retain attachment bytes, keys or provider endpoints.
+struct PendingText: Codable, Identifiable {
+    let id: UUID
+    let text: String
+    let submitted: Date
+    let timeZone: String
+    let calendarID: String
+    let providerID: String
+    let credentialVersion: UUID
+    let reminderListID: String?
+    let useReminders: Bool
+    let background: Bool
+    var drafts: [Draft]?
+    var questions: [String]?
+    var needsOriginalAttachment: Bool?
+    var label: String {
+        if let drafts, !drafts.isEmpty {
+            return "待确认 \(drafts.count) 项 · " + drafts[0].event.title
+        }
+        return String(text.prefix(38))
+    }
+
+    func matches(_ preferences: AppPreferences, config: ProviderConfig) -> Bool {
+        providerID == config.id && credentialVersion == config.credentialVersion
+            && timeZone == preferences.timeZone && calendarID == preferences.calendarID
+            && reminderListID == preferences.reminderListID && useReminders == preferences.sendTasksToReminders
+    }
+}
+
+struct LocalNote: Identifiable, Equatable {
+    let id: UUID
+    let created: Date
+    let body: String
+
+    /// A request for silence alone still describes a calendar item.
+    static func explicitContent(_ text: String) -> String? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = #"^(?:小记[：:\s]+|(?:帮我)?(?:存为小记|保存为小记|记为小记|记个小记|只记一下|只做记录)[：:\s,，]*|(?:不用|不要|无需|别)(?:提醒|通知)(?:我)?[，,。]?(?:只)?记(?:一下|下来)(?:就行|就好)?[：:\s,，]*)"#
+        let suffix = #"[，,。](?:只记一下(?:就行|就好)?|存为小记|记为小记|(?:不用|不要|无需|别)提醒(?:我)?[，,。]?记一下(?:就行|就好))[。！!]*$"#
+        let cleaned = raw.replacingOccurrences(of: prefix, with: "", options: .regularExpression)
+            .replacingOccurrences(of: suffix, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned != raw else { return nil }
+        return cleaned.isEmpty ? raw : cleaned
+    }
+}
+
 struct SavedDraft: Codable {
     var text: String
     var drafts: [Draft]
     var questions: [String]
     var updatedAt = Date()
+    var activeID: UUID?
+    var pendingTexts: [PendingText]?
+    var submitted: Date?
+    var nextText: String?
+    var needsOriginalAttachment: Bool?
 }
 
 final class LocalStore {
@@ -21,6 +73,7 @@ final class LocalStore {
         try run("PRAGMA journal_mode=WAL;")
         try run("PRAGMA synchronous=FULL;")
         try run("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, created REAL NOT NULL, status TEXT NOT NULL, payload BLOB NOT NULL);")
+        try run("CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, created REAL NOT NULL, body BLOB NOT NULL);")
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dbURL.path)
     }
     deinit { sqlite3_close(database) }
@@ -95,6 +148,54 @@ final class LocalStore {
         }
         return result
     }
+    private func noteStatement(_ sql: String, id: UUID? = nil) throws -> OpaquePointer {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw AppError("无法打开本机小记。")
+        }
+        if let id {
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(statement, 1, id.uuidString, -1, transient)
+        }
+        return statement
+    }
+
+    func notes(id: UUID? = nil) throws -> [LocalNote] {
+        let statement = try noteStatement("SELECT id,created,body FROM notes " + (id == nil ? "ORDER BY created DESC" : "WHERE id=?"), id: id)
+        defer { sqlite3_finalize(statement) }
+        var result: [LocalNote] = []
+        while true {
+            let code = sqlite3_step(statement)
+            if code == SQLITE_DONE { return result }
+            guard code == SQLITE_ROW, let raw = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: raw)),
+                  let bytes = sqlite3_column_blob(statement, 2),
+                  let text = String(data: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 2))), encoding: .utf8) else {
+                throw AppError("小记无法读取，原记录仍保留在本机。")
+            }
+            result.append(LocalNote(id: id, created: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)), body: text))
+        }
+    }
+
+    func saveNote(_ note: LocalNote) throws {
+        if let previous = try notes(id: note.id).first {
+            guard previous.body == note.body else { throw AppError("这条小记已经有其他内容，请保留原文并重新输入。") }
+            return
+        }
+        let statement = try noteStatement("INSERT INTO notes (id, created, body) VALUES (?, ?, ?)", id: note.id)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 2, note.created.timeIntervalSince1970)
+        let data = Data(note.body.utf8)
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        _ = data.withUnsafeBytes { sqlite3_bind_blob(statement, 3, $0.baseAddress, Int32(data.count), transient) }
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError("小记未保存，原文仍在输入框中。") }
+    }
+
+    func deleteNote(_ id: UUID) throws {
+        let statement = try noteStatement("DELETE FROM notes WHERE id=?", id: id)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw AppError("未能删除这条小记。") }
+    }
+
     func prune() throws {
         // Keep unresolved writes indefinitely: age alone is not proof they never reached EventKit.
         let cutoff = Date().addingTimeInterval(-30 * 86400).timeIntervalSince1970

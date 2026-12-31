@@ -35,6 +35,7 @@ struct AppSettingsView: View {
                     switch model.settingsPage {
                     case .models: ModelSettingsView(model: model).onAppear { model.selectProvider(model.selectedPreset) }
                     case .calendar: CalendarSettingsView(model: model)
+                    case .time: TimePreferenceSettings(model: model)
                     case .general: GeneralSettingsView(model: model)
                     case .privacy: privacy
                     case .updates: UpdateSettingsView(updater: updater)
@@ -55,7 +56,8 @@ struct AppSettingsView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Toggle("保留未完成的文字与日程草稿", isOn: $model.preferences.keepDraft)
                         .onChange(of: model.preferences.keepDraft) { _, _ in model.persistPreferences(); model.persistDraft() }
-                    Text("草稿只恢复最近 7 天内容；附件仅保留到本次应用退出。回执保留 30 天，未查明的操作继续保留。").font(.caption).foregroundStyle(.secondary)
+                    Text("手动保存的小记只留在本机，保留到你删除。它们独立于草稿设置。").font(.caption).foregroundStyle(.secondary)
+                    Text("草稿和排队文字可恢复 7 天，附件仅保留到退出。重启后需手动提交待处理文字。回执保留 30 天，结果不明的记录继续保留。").font(.caption).foregroundStyle(.secondary)
                     Text("文件位于本机 Application Support/iCloudScheduler；不额外加密，系统磁盘保护由 macOS 管理。").font(.caption).foregroundStyle(.secondary)
                 }.padding(8)
             }
@@ -174,6 +176,47 @@ struct ModelSettingsView: View {
     }
 }
 
+struct TimedReminderSettings: View {
+    @ObservedObject var model: AppModel
+    private var rules: TimePreferences { model.preferences.timePreferences }
+    private var isEnabled: Bool { rules.useDayPartReminders && model.preferences.reminderMinutes > 0 }
+
+    private func example(_ label: String, _ slot: TimeSlot) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(TimePreferences.clock(rules.minutes(for: slot)) + " 提醒").monospacedDigit()
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("按时段提前提醒", isOn: Binding(
+                get: { isEnabled },
+                set: { model.preferences.timePreferences.useDayPartReminders = $0 }
+            ))
+                .disabled(model.preferences.reminderMinutes <= 0)
+            if isEnabled {
+                HStack(spacing: 12) {
+                    example("上午的安排", .earlyMorning)
+                    example("下午的安排", .morning)
+                    example("晚上的安排", .noon)
+                }
+                .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                Text("默认只提醒一次。可以在「常用时间」里调整早上、上午和中午的钟点。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Text(isEnabled ? "若已错过，改为提前" : "定时日程提前")
+                TextField("分钟", value: $model.preferences.reminderMinutes, format: .number.grouping(.never))
+                    .frame(width: 65)
+                Text("分钟").foregroundStyle(.secondary)
+            }
+            Text("填 0 只在开始时提醒，填 -1 不提醒。最多提前 7 天。")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct CalendarSettingsView: View {
     @ObservedObject var model: AppModel
     var body: some View {
@@ -229,8 +272,8 @@ struct CalendarSettingsView: View {
             }
             GroupBox("默认提醒") {
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack { Text("定时日程提前"); TextField("分钟", value: $model.preferences.reminderMinutes, format: .number).frame(width: 65); Text("分钟").foregroundStyle(.secondary) }
-                    Text("0 表示开始时提醒，-1 表示不提醒；最多提前 7 天。").font(.caption2).foregroundStyle(.secondary)
+                    TimedReminderSettings(model: model)
+                    Divider()
                     Toggle("全天日程提醒", isOn: $model.preferences.allDayReminder.enabled)
                     if model.preferences.allDayReminder.enabled {
                         HStack {
@@ -276,6 +319,10 @@ struct GeneralSettingsView: View {
                     }.onChange(of: model.preferences.enterSubmits) { _, _ in model.persistPreferences() }
                     Toggle("提交后后台运行", isOn: $model.preferences.runInBackground)
                         .onChange(of: model.preferences.runInBackground) { _, _ in model.persistPreferences() }
+                    if model.preferences.runInBackground {
+                        Toggle("写入成功后短暂显示时间和标题", isOn: $model.preferences.showBackgroundReceipt)
+                            .onChange(of: model.preferences.showBackgroundReceipt) { _, _ in model.persistPreferences() }
+                    }
                     if !model.shortcutError.isEmpty { Text(model.shortcutError).font(.caption).foregroundStyle(.orange) }
                 }.padding(8)
             }

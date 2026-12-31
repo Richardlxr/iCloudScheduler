@@ -20,7 +20,7 @@ struct CaptureView: View {
                 Text("隔离测试 · 不会写入真实日历").font(.headline).foregroundStyle(.orange).padding(10)
             }
             if let message = model.errorMessage {
-                let allowRawFallback = model.stage == .input && !model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.writing && !model.isGenerating
+                let allowRawFallback = model.stage == .input && model.inputAction == "生成日程" && model.canSaveNote
                 Notice(message: message,
                        actionTitle: allowRawFallback ? "按原文记为待办" : nil,
                        action: allowRawFallback ? { model.saveRawTextFallback() } : nil,
@@ -32,13 +32,20 @@ struct CaptureView: View {
             case .analyzing: progress
             case .review: DraftReviewView(model: model)
             case .receipt, .history: ReceiptView(model: model)
+            case .notes: LocalNotesView(model: model)
+            case .adjustment: AdjustmentView(model: model)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
         .ignoresSafeArea(.container, edges: .top)
-        .onChange(of: model.text) { _, _ in model.inputChanged() }
+        .sheet(isPresented: Binding(get: { model.inspectingBatchID != nil }, set: { if !$0 { model.inspectingBatchID = nil } })) {
+            if let batch = model.inspectingBatchID {
+                ReceiptInspector(model: model, batchID: batch)
+            }
+        }
         .onDrop(of: [.fileURL], isTargeted: $windowDropTarget) { providers in
+            guard model.stage == .input else { return false }
             for provider in providers {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
@@ -52,29 +59,32 @@ struct CaptureView: View {
         switch model.stage {
         case .input: return "新建日程"
         case .analyzing: return "识别日程"
-        case .review: return "确认日程"
+        case .review: return model.editingID == nil ? "确认日程" : "编辑安排"
         case .receipt:
-            let clean = !model.batchReceipts.isEmpty && model.batchReceipts.allSatisfy { $0.status == "saved" && $0.warning == nil }
-            return clean ? "已添加 · 请核对" : "添加结果"
+            if model.batchReceipts.contains(where: { ["prepared", "uncertain", "rescheduling", "undoing"].contains($0.status) }) { return "写入结果待核对" }
+            if !model.drafts.isEmpty { return "处理结果" }
+            return !model.batchReceipts.isEmpty && model.batchReceipts.allSatisfy { $0.status == "saved" } ? "已写入" : "处理结果"
         case .history: return "近期记录"
+        case .notes: return "本机小记"
+        case .adjustment: return "调整已有安排"
         }
     }
     private var header: some View {
         HStack(spacing: 9) {
-            if model.stage == .review || model.stage == .history || model.stage == .receipt {
+            if model.stage == .review || model.stage == .history || model.stage == .receipt || model.stage == .notes || model.stage == .adjustment {
                 Button {
-                    if model.stage == .receipt && model.drafts.isEmpty {
-                        model.batchReceipts = []
-                        model.errorMessage = nil
-                    }
-                    model.setStage(.input)
-                } label: { Image(systemName: "arrow.left") }.buttonStyle(ToolbarIconStyle()).help("返回输入").accessibilityLabel("返回输入").disabled(model.isGenerating)
+                    model.returnToInput()
+                } label: { Image(systemName: "arrow.left") }.buttonStyle(ToolbarIconStyle()).help("返回输入").accessibilityLabel("返回输入").disabled(model.isGenerating || model.editingID != nil)
             } else { Image(systemName: "calendar.badge.plus").font(.system(size: 15, weight: .medium)).foregroundStyle(Color.accentColor)
                 .frame(width: 30, height: 30).background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 9)) }
             Text(title).font(.system(size: 14, weight: .semibold))
             if model.isDemo { Text("界面示例").font(.caption2).foregroundStyle(.secondary) }
             Spacer()
-            Button { model.setStage(.history) } label: { Image(systemName: "clock.arrow.circlepath") }.buttonStyle(ToolbarIconStyle()).help("近期记录").accessibilityLabel("近期记录").disabled(model.isGenerating)
+            if model.stage == .input {
+                Button { model.showNotes() } label: { Image(systemName: "note.text") }
+                    .buttonStyle(ToolbarIconStyle()).help("本机小记").accessibilityLabel("本机小记")
+            }
+            Button { model.setStage(.history) } label: { Image(systemName: "clock.arrow.circlepath") }.buttonStyle(ToolbarIconStyle()).help("近期记录").accessibilityLabel("近期记录").disabled(model.isGenerating || model.editingID != nil || model.expandingEditor)
             Button { model.showSettings?() } label: { Image(systemName: "slider.horizontal.3") }.buttonStyle(ToolbarIconStyle()).help("设置 ⌘,").accessibilityLabel("设置")
             Button {
                 if model.stage == .receipt && model.drafts.isEmpty { model.dismissCompletedReceipt() }
@@ -86,8 +96,34 @@ struct CaptureView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
+                    if let anchor = model.referenceDate, !model.text.isEmpty {
+                        Text("按 \(anchor.formatted()) 理解相对日期").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if model.needsOriginalAttachment {
+                        HStack {
+                            Text("原附件未留存，请重新添加。").foregroundStyle(.orange)
+                            Spacer()
+                            Button(model.text.isEmpty ? "重新开始" : "只保留文字") { model.clearMissingAttachment() }
+                        }.font(.caption)
+                    }
+                    if !model.pendingTexts.isEmpty {
+                        Menu("待处理 · \(model.pendingTexts.count) 条") {
+                            ForEach(model.pendingTexts) { item in
+                                Button("\(item.submitted.formatted())  \(item.label)") { model.takePending(item.id) }
+                            }
+                        }
+                        .disabled(!model.text.isEmpty || !model.attachments.isEmpty || !model.drafts.isEmpty || model.needsOriginalAttachment)
+                        .help("输入框为空时，可继续处理文字或草稿。")
+                    }
+                    if !model.nextText.isEmpty {
+                        Button("继续编辑下一条 · \(model.nextText.prefix(24))") {
+                            model.text = model.nextText
+                            model.nextText = ""
+                            model.inputChanged()
+                        }.disabled(!model.text.isEmpty || !model.attachments.isEmpty || !model.drafts.isEmpty || model.needsOriginalAttachment)
+                    }
                     VStack(alignment: .leading, spacing: 9) {
-                        TextInput(text: $model.text, enterSubmits: model.preferences.enterSubmits,
+                        TextInput(text: Binding(get: { model.text }, set: { model.text = $0; model.inputChanged() }), enterSubmits: model.preferences.enterSubmits,
                                   commit: { model.analyze() }, hide: { model.persistDraft(); model.hidePanel?() },
                                   imagePaste: model.addPastedImage, dropFiles: { model.addAttachments($0) },
                                   focusChanged: { editorFocused = $0 }, dropTargeted: { editorDropTarget = $0 },
@@ -110,6 +146,13 @@ struct CaptureView: View {
                                 .buttonStyle(.borderless).help("添加图片、PDF 或文本文件")
                             if !model.attachments.isEmpty {
                                 Text("\(model.attachments.count)/5").monospacedDigit().foregroundStyle(.secondary)
+                            }
+                            if !model.text.isEmpty && model.attachments.isEmpty && model.drafts.isEmpty && !model.needsOriginalAttachment {
+                                Button("存为小记") { model.saveLocalNote() }
+                                    .buttonStyle(.link).disabled(!model.canSaveNote)
+                                    .help("只保存在本机，保留到删除。不发提醒，也不发给模型")
+                                Button(model.preferences.keepDraft ? "暂存" : "暂存到退出") { model.deferText() }
+                                    .buttonStyle(.borderless).help("留在待处理文字中，不调用模型")
                             }
                             Spacer()
                             Text(model.preferences.enterSubmits ? "↵ 生成 · ⇧↵ 换行" : "⌘↵ 生成 · ↵ 换行").foregroundStyle(.secondary)
@@ -155,7 +198,11 @@ struct CaptureView: View {
                 }.labelsHidden().frame(maxWidth: 160)
                 .onChange(of: model.preferences.calendarID) { _, _ in model.persistPreferences() }
                 Spacer(minLength: 0)
-                Button(model.preferences.enterSubmits ? "生成日程 ↵" : "生成日程 ⌘↵") { model.analyze() }.buttonStyle(.borderedProminent).disabled(!model.canAnalyze)
+                if model.drafts.isEmpty {
+                    Button(model.inputAction + (model.preferences.enterSubmits ? " ↵" : " ⌘↵")) { model.analyze() }.buttonStyle(.borderedProminent).disabled(!model.canAnalyze)
+                } else {
+                    Button("继续处理草稿") { model.setStage(.review) }.buttonStyle(.borderedProminent)
+                }
             }.font(.caption).controlSize(.regular).padding(.horizontal, 16).padding(.vertical, 13).background(AppStyle.surface)
         }
     }
@@ -163,7 +210,18 @@ struct CaptureView: View {
         VStack(alignment: .leading, spacing: 19) {
             HStack { ProgressView().controlSize(.small); Text(model.statusMessage).font(.callout) }
             Text(model.preferences.confirmBeforeAdding && !model.preferences.runInBackground ? "生成后由你确认，收起窗口仍会继续。" : "信息完整时自动添加，未完成时弹窗提示。") .font(.caption).foregroundStyle(.secondary)
-            HStack { Spacer(); Button("取消分析") { model.cancelAnalysis() } }
+            HStack {
+                TextField("再记一件，按回车排队", text: $model.nextText)
+                    .textFieldStyle(.roundedBorder).onSubmit { model.enqueueText() }
+                    .onChange(of: model.nextText) { _, _ in model.persistDraft() }
+                Button("排队") { model.enqueueText() }
+                    .disabled(model.nextText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.nextText.count > 20_000)
+            }
+            HStack {
+                if !model.pendingTexts.isEmpty { Text("另有 \(model.pendingTexts.count) 条文字待处理").font(.caption) }
+                Spacer()
+                Button("取消分析") { model.cancelAnalysis() }
+            }
         }.padding(24).frame(maxHeight: .infinity, alignment: .top)
     }
 }

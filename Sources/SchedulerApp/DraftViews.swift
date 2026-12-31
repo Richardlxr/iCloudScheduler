@@ -4,10 +4,32 @@ import SchedulerCore
 struct DraftReviewView: View {
     @ObservedObject var model: AppModel
     var body: some View {
+        if let id = model.editingID, let draft = model.drafts.first(where: { $0.id == id }) {
+            ScrollView {
+                DraftEditor(draft: draft, calendars: draft.usesReminders ? model.reminderLists : model.calendars,
+                            preferences: model.preferences.timePreferences, save: { value in
+                    if let i = model.drafts.firstIndex(where: { $0.id == value.id }) { model.drafts[i] = value }
+                    model.editingID = nil
+                    model.detectRepeatedAdditions()
+                    model.refreshConflicts()
+                    model.persistDraft()
+                    model.resizePanel?()
+                }, cancel: { model.editingID = nil; model.resizePanel?() })
+                .id(id).padding(16).appCard().padding(.horizontal, 16)
+            }.padding(.bottom, 12)
+        } else {
+            review
+        }
+    }
+
+    private var review: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack { Text("\(model.drafts.count) 项安排").fontWeight(.medium); Spacer(); Label(model.preferences.timeZone, systemImage: "globe") }.font(.caption).foregroundStyle(.secondary)
+                    if model.sourceLocked {
+                        Text("这里只显示未处理的安排。返回时会暂存这些草稿。").font(.caption).foregroundStyle(.secondary)
+                    }
                     if !model.questions.isEmpty {
                         Text(model.questions.joined(separator: "\n")).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     }
@@ -41,12 +63,15 @@ struct DraftReviewView: View {
                                             .font(.system(size: 13, weight: .medium))
                                             .foregroundStyle(draft.event.startLocal == nil ? Color.orange : Color.primary)
                                     }
+                                    if let plan = draft.event.plannedSummary {
+                                        Label(plan, systemImage: "pencil.and.list.clipboard").font(.caption)
+                                    }
                                     if let recurrence = draft.event.recurrence {
                                         Label(recurrence.label, systemImage: "repeat").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.accentColor)
                                     }
                                     HStack(spacing: 10) {
                                         if !draft.event.location.isEmpty { Label(draft.event.location, systemImage: "mappin.and.ellipse") }
-                                        if !draft.intent.touchesExistingEvent { Label(reminderText(draft.event), systemImage: "bell") }
+                                        if !draft.intent.touchesExistingEvent { Label(draft.event.reminderSummary, systemImage: "bell") }
                                     }.font(.caption).foregroundStyle(.secondary)
                                     if !draft.intent.touchesExistingEvent {
                                     HStack(spacing: 5) {
@@ -89,13 +114,6 @@ struct DraftReviewView: View {
                             if model.editingID == nil && !model.isDemo && !draft.intent.touchesExistingEvent {
                                 DraftClarificationView(model: model, draftID: draft.id)
                             }
-                            if model.editingID == draft.id {
-                                Divider()
-                                DraftEditor(draft: draft, calendars: model.calendars, save: { value in
-                                    if let i = model.drafts.firstIndex(where: { $0.id == value.id }) { model.drafts[i] = value }
-                                    model.editingID = nil; model.refreshConflicts(); model.persistDraft(); model.resizePanel?()
-                                }, cancel: { model.editingID = nil; model.resizePanel?() })
-                            }
                         }.disabled(model.isGenerating).padding(16).appCard(border: draft.conflicts.isEmpty ? AppStyle.border : Color.orange.opacity(0.5))
                     }
                     if !model.calendarAuthorized && !model.isDemo {
@@ -114,6 +132,10 @@ struct DraftReviewView: View {
                         .frame(minWidth: 65)
                 }.buttonStyle(.bordered).help("丢弃选中的草稿，日历中已有的日程不受影响")
                     .disabled(model.writing || model.isGenerating || model.selectedDrafts.isEmpty)
+                if !model.isDemo && !model.drafts.isEmpty {
+                    Button("稍后处理") { model.setReviewAside() }
+                        .disabled(model.writing || model.isGenerating || model.editingID != nil)
+                }
                 Spacer()
                 Button(model.reviewActionTitle, role: model.selectedIntents == [.cancel] ? .destructive : nil) { model.confirmAndWriteSelected() }
                     .buttonStyle(.borderedProminent).controlSize(.large)
@@ -129,24 +151,11 @@ struct DraftReviewView: View {
                                                      allDay: draft.event.allDay, timeZone: draft.event.timeZone,
                                                      calendarName: "", partOfSeries: false).when
     }
-    private func reminderText(_ event: ExtractedEvent) -> String {
-        if event.allDay { return "全天提醒按设置" }
-        let minutes = event.allReminderMinutes.sorted(by: >)
-        guard !minutes.isEmpty else { return "不提醒" }
-        // The earliest alarm keeps the 提前, the rest are read against it.
-        let parts = minutes.map { value -> String in
-            switch value {
-            case 0: "开始时"
-            case _ where value % 1440 == 0: "\(value / 1440) 天"
-            case _ where value % 60 == 0: "\(value / 60) 小时"
-            default: "\(value) 分钟"
-            }
-        }
-        return (minutes[0] == 0 ? "" : "提前 ") + parts.joined(separator: "、") + "提醒"
-    }
     private func displayTime(_ event: ExtractedEvent, toReminders: Bool = false) -> String {
-        guard let start = event.startLocal else { return "需要补充开始时间" }
+        guard let start = event.startLocal else { return "需要核对时间" }
+        if event.isDeadline == true { return "截止 " + ExtractedEvent.shortTime(start) }
         if event.isPointReminder {
+            if event.isAppointment && !toReminders { return ExtractedEvent.shortTime(start) }
             return "\(start.prefix(10))  \(start.dropFirst(11).prefix(5)) · " + (toReminders ? "待办到期" : "时间点提醒")
         }
         guard let end = event.endLocal else { return "需要补充结束日期" }
@@ -270,9 +279,11 @@ struct DraftEditor: View {
     @ViewState private var repeatEnd: Date
     @ViewState private var message = ""
     let calendars: [CalendarChoice]
+    let preferences: TimePreferences
     let save: (Draft) -> Void
     let cancel: () -> Void
-    init(draft: Draft, calendars: [CalendarChoice], save: @escaping (Draft) -> Void, cancel: @escaping () -> Void) {
+    init(draft: Draft, calendars: [CalendarChoice], preferences: TimePreferences,
+         save: @escaping (Draft) -> Void, cancel: @escaping () -> Void) {
         _value = State(initialValue: draft)
         let parsedStart = draft.event.startLocal.flatMap { try? Temporal.parse($0, timeZone: draft.event.timeZone, allDay: draft.event.allDay) }
         let parsedEnd = draft.event.endLocal.flatMap { try? Temporal.parse($0, timeZone: draft.event.timeZone, allDay: draft.event.allDay) }
@@ -285,7 +296,7 @@ struct DraftEditor: View {
         _hasRepeatEnd = State(initialValue: recurrence?.until != nil)
         let until = recurrence?.until.flatMap { try? Temporal.parse($0, timeZone: draft.event.timeZone, allDay: true) }
         _repeatEnd = State(initialValue: until ?? (parsedStart ?? Date()).addingTimeInterval(90 * 86400))
-        self.calendars = calendars; self.save = save; self.cancel = cancel
+        self.calendars = calendars; self.preferences = preferences; self.save = save; self.cancel = cancel
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -298,13 +309,13 @@ struct DraftEditor: View {
                         end = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: start)) ?? end
                     }
                 }
-            Toggle("设置开始时间", isOn: $hasStart).font(.caption)
+            Toggle(value.event.isDeadline == true ? "设置截止时间" : "设置开始时间", isOn: $hasStart).font(.caption)
             if hasStart {
-                DatePicker("开始", selection: $start, displayedComponents: value.event.allDay ? [.date] : [.date, .hourAndMinute])
+                DatePicker(value.event.isDeadline == true ? "截止" : "开始", selection: $start, displayedComponents: value.event.allDay ? [.date] : [.date, .hourAndMinute])
             }
-            if !value.event.allDay {
+            if !value.event.allDay && (value.event.isDeadline != true || hasEnd) {
                 Toggle("设置结束时间", isOn: $hasEnd).font(.caption)
-                if !hasEnd { Text("仅设开始时间：保存为时间点提醒。日历中显示为 1 分钟，不占用忙碌时间。").font(.caption).foregroundStyle(.secondary) }
+                if !hasEnd && !value.usesReminders && value.event.isDeadline != true { Text("只设开始时间时，日历显示 1 分钟，不占用忙碌时间。").font(.caption).foregroundStyle(.secondary) }
             }
             if value.event.allDay || hasEnd {
                 DatePicker(value.event.allDay ? "结束日期（不包含）" : "结束", selection: $end, displayedComponents: value.event.allDay ? [.date] : [.date, .hourAndMinute])
@@ -325,14 +336,8 @@ struct DraftEditor: View {
             }
             TextField("时区，如 Asia/Shanghai", text: $value.event.timeZone)
             TextField("地点（选填）", text: $value.event.location)
-            Picker("目标日历", selection: $value.calendarID) { Text("请选择").tag(""); ForEach(calendars) { Text($0.displayName).tag($0.id) } }
-            HStack {
-                Toggle("提醒", isOn: Binding(get: { value.event.reminderMinutes != nil }, set: { value.event.reminderMinutes = $0 ? (hasEnd ? 15 : 0) : nil }))
-                if value.event.reminderMinutes != nil {
-                    TextField("分钟", value: Binding(get: { value.event.reminderMinutes ?? 0 }, set: { value.event.reminderMinutes = $0 }), format: .number).frame(width: 65)
-                    Text(value.event.allDay ? "全天提醒使用设置中的时间" : "分钟前（0 为开始时）").foregroundStyle(.secondary)
-                }
-            }.font(.caption)
+            Picker(value.usesReminders ? "提醒事项清单" : "目标日历", selection: $value.calendarID) { Text("请选择").tag(""); ForEach(calendars) { Text($0.displayName).tag($0.id) } }
+            IndependentTimeEditor(event: $value.event, anchor: start, preferences: preferences)
             if !message.isEmpty { Text(message).font(.caption).foregroundStyle(.red) }
             HStack { Spacer(); Button("取消", action: cancel); Button("完成") { commit() }.buttonStyle(.borderedProminent) }
         }.textFieldStyle(.roundedBorder)
@@ -343,11 +348,14 @@ struct DraftEditor: View {
         next.event.startLocal = hasStart ? Temporal.format(start, timeZone: value.event.timeZone, allDay: value.event.allDay) : nil
         next.event.endLocal = value.event.allDay || hasEnd ? Temporal.format(end, timeZone: value.event.timeZone, allDay: value.event.allDay) : nil
         next.event.repeatRule = repeatRule.isEmpty ? nil : repeatRule
-        next.event.repeatCount = nil
+        if repeatRule.isEmpty || hasRepeatEnd || repeatRule != value.event.repeatRule { next.event.repeatCount = nil }
         next.event.repeatUntil = repeatRule.isEmpty || !hasRepeatEnd ? nil
             : Temporal.format(repeatEnd, timeZone: value.event.timeZone, allDay: true)
         if repeatRule.isEmpty { next.event.repeatDays = nil }
         next.reviewed = true; next.event.missing = []
+        next.event.timeConcern = nil
+        next.event.timingNote = nil
+        next.event.refreshDayPartReminder(now: Date(), preferences: preferences)
         next.conflicts = []; next.conflictAcknowledged = false
         let errors = DraftValidator.errors(next, requireCalendar: false)
         guard errors.isEmpty else { message = errors.joined(separator: "\n"); return }
@@ -360,6 +368,12 @@ struct ReceiptView: View {
     @ViewState private var pendingUndo: OperationReceipt?
     @ViewState private var editingReceiptID: UUID?
     private var items: [OperationReceipt] { model.stage == .history ? model.receipts : model.batchReceipts }
+    private func verifyButton(_ receipt: OperationReceipt) -> some View {
+        let checking = model.verifyingIDs.contains(receipt.id)
+        return Button(checking ? "正在核对…" : "核对写入结果") {
+            Task { await model.reconcile(receipt) }
+        }.font(.caption).disabled(checking)
+    }
     private func canUndo(_ receipt: OperationReceipt) -> Bool {
         switch receipt.draft.intent {
         case .add: receipt.fingerprint != nil
@@ -384,7 +398,9 @@ struct ReceiptView: View {
     }
     private func displayWhen(_ event: ExtractedEvent, toReminders: Bool) -> String {
         guard let start = event.startLocal else { return "未设置时间" }
+        if event.isDeadline == true { return "截止 " + ExtractedEvent.shortTime(start) }
         if event.isPointReminder {
+            if event.isAppointment && !toReminders { return ExtractedEvent.shortTime(start) }
             return "\(start.prefix(10))  \(start.dropFirst(11).prefix(5)) · " + (toReminders ? "待办提醒" : "时间点提醒")
         }
         guard let end = event.endLocal else { return start }
@@ -398,20 +414,6 @@ struct ReceiptView: View {
         let startDay = String(start.prefix(10)), endDay = String(end.prefix(10))
         let startClock = String(start.dropFirst(11).prefix(5)), endClock = String(end.dropFirst(11).prefix(5))
         return startDay == endDay ? "\(startDay)  \(startClock) – \(endClock)" : "\(startDay) \(startClock) → \(endDay) \(endClock)"
-    }
-    private func reminderSummary(_ event: ExtractedEvent) -> String {
-        if event.allDay { return "全天提醒按设置" }
-        let minutes = event.allReminderMinutes.sorted(by: >)
-        guard !minutes.isEmpty else { return "不提醒" }
-        let parts = minutes.map { value -> String in
-            switch value {
-            case 0: "开始时"
-            case _ where value % 1440 == 0: "\(value / 1440) 天"
-            case _ where value % 60 == 0: "\(value / 60) 小时"
-            default: "\(value) 分钟"
-            }
-        }
-        return (minutes[0] == 0 ? "" : "提前 ") + parts.joined(separator: "、") + "提醒"
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -439,16 +441,33 @@ struct ReceiptView: View {
                                 }
                             }
 
+                            if receipt.draft.intent == .add && receipt.status == "saved" {
+                                let target = receipt.draft.usesReminders ? "提醒事项" : "日历"
+                                Label(receipt.readBack == true ? "已在\(target)中找到" : receipt.readBack == false ? "系统已保存，暂未读回" : "已保存到\(target)",
+                                      systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
+                                if model.stage == .history {
+                                    Text(displayWhen(event, toReminders: receipt.draft.usesReminders)).font(.caption)
+                                    if let plan = event.plannedSummary { Text(plan).font(.caption) }
+                                    Text(event.reminderSummary).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if receipt.readBack == true && receipt.fingerprint == nil {
+                                    Text("已核对记录标记。请在系统中查看当前时间和提醒。").font(.caption).foregroundStyle(.secondary)
+                                }
+                                if receipt.readBack == false {
+                                    verifyButton(receipt)
+                                }
+                            }
                             if receipt.status == "undone" {
                                 Text(receipt.message.isEmpty ? "已撤销此项日程。" : receipt.message)
                                     .font(.caption).foregroundStyle(.secondary)
-                            } else if model.stage == .receipt && receipt.draft.intent == .add {
+                            } else if model.stage == .receipt && receipt.draft.intent == .add && receipt.status == "saved" {
                                 Label(displayWhen(event, toReminders: receipt.draft.usesReminders), systemImage: "clock")
                                     .font(.system(size: 13, weight: .medium))
                                 HStack(spacing: 10) {
                                     if !event.location.isEmpty { Label(event.location, systemImage: "mappin.and.ellipse") }
-                                    Label(reminderSummary(event), systemImage: "bell")
+                                    if let plan = event.plannedSummary { Label(plan, systemImage: "pencil.and.list.clipboard") }
                                 }.font(.caption).foregroundStyle(.secondary)
+                                Label(event.reminderSummary, systemImage: "bell").font(.caption).foregroundStyle(.secondary)
                                 if let timingNote = event.timingNote, !timingNote.isEmpty {
                                     Text(timingNote).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                                 }
@@ -469,6 +488,7 @@ struct ReceiptView: View {
 
                             if isEditableAdd {
                                 HStack(spacing: 6) {
+                                    if event.isDeadline != true && event.recurrence == nil && editingReceiptID == nil {
                                     Button("+1小时") { model.shiftSavedReceipt(receipt, minutes: 60) }
                                         .buttonStyle(SuggestionStyle())
                                     ForEach([DueWindow(day: .today, part: .evening),
@@ -477,11 +497,12 @@ struct ReceiptView: View {
                                         Button(window.label) { model.adjustSavedReceipt(receipt, by: window) }
                                             .buttonStyle(SuggestionStyle())
                                     }
-                                    Button(editingReceiptID == receipt.id ? "收起" : "改时间") {
+                                    }
+                                    Button(editingReceiptID == receipt.id ? "收起" : event.isDeadline == true ? "修改截止、计划或提醒" : "改时间") {
                                         editingReceiptID = editingReceiptID == receipt.id ? nil : receipt.id
                                     }.buttonStyle(SuggestionStyle())
                                     Spacer(minLength: 0)
-                                    if canUndo(receipt) {
+                                    if canUndo(receipt), editingReceiptID == nil {
                                         Button("撤销") {
                                             editingReceiptID = nil
                                             model.undo(receipt)
@@ -489,24 +510,40 @@ struct ReceiptView: View {
                                     }
                                 }.disabled(model.writing)
 
-                                if editingReceiptID == receipt.id {
-                                    Divider()
-                                    ReceiptTimeEditor(event: event) { start, end, allDay in
-                                        editingReceiptID = nil
-                                        model.updateSavedReceiptTime(receipt, start: start, end: end, allDay: allDay)
-                                    } cancel: {
-                                        editingReceiptID = nil
-                                    }
-                                }
                             } else {
                                 if receipt.status == "saved", canUndo(receipt) {
-                                    Button(undoTitle(receipt)) { pendingUndo = receipt }.font(.caption)
+                                    HStack {
+                                        if receipt.draft.intent == .add {
+                                            Button(editingReceiptID == receipt.id ? "收起" : "改时间") {
+                                                editingReceiptID = editingReceiptID == receipt.id ? nil : receipt.id
+                                            }.buttonStyle(.link)
+                                        }
+                                        Button(undoTitle(receipt)) { pendingUndo = receipt }.disabled(editingReceiptID != nil)
+                                    }.font(.caption)
                                 }
                                 if ["prepared", "uncertain"].contains(receipt.status) {
-                                    Button("核对写入结果") { model.reconcile(receipt) }.font(.caption)
+                                    if receipt.draft.intent == .add {
+                                        verifyButton(receipt)
+                                    } else {
+                                        Text("请在系统日历核对原日程，暂勿重复操作。").font(.caption).foregroundStyle(.orange)
+                                    }
+                                }
+                                if receipt.status == "rescheduling", let pending = receipt.pendingEvent {
+                                    Text("上次保存  " + displayWhen(event, toReminders: receipt.draft.usesReminders) + " · " + event.reminderSummary)
+                                    Text("本次申请  " + displayWhen(pending, toReminders: receipt.draft.usesReminders) + " · " + pending.reminderSummary)
+                                        .foregroundStyle(.orange)
                                 }
                                 if receipt.status == "undoing" {
                                     Text("撤销结果不确定，请在系统日历核对；不会自动重试。").font(.caption).foregroundStyle(.orange)
+                                }
+                            }
+                            if editingReceiptID == receipt.id && receipt.status == "saved" {
+                                Divider()
+                                ReceiptTimeEditor(event: event, preferences: model.preferences.timePreferences) { start, end, allDay, edited in
+                                    model.updateSavedReceiptTime(receipt, start: start, end: end, allDay: allDay, edited: edited)
+                                    if model.errorMessage == nil { editingReceiptID = nil }
+                                } cancel: {
+                                    editingReceiptID = nil
                                 }
                             }
                         }.padding(14).appCard(border: receipt.draft.conflicts.isEmpty ? AppStyle.border : Color.orange.opacity(0.45))
@@ -515,11 +552,14 @@ struct ReceiptView: View {
             }
             Divider()
             HStack(spacing: 10) {
-                Text(model.stage == .receipt ? "可在此直接微调时间或撤销" : "跨设备同步与提醒由系统日历完成")
+                Text(model.stage == .receipt ? "跨设备同步由系统完成" : "可在系统日历或提醒事项核对")
                     .font(.caption2).foregroundStyle(.secondary)
                 Spacer()
-                Button("再记一件") { editingReceiptID = nil; model.resetInput() }
-                    .buttonStyle(.bordered)
+                if !model.drafts.isEmpty {
+                    Button("继续处理") { editingReceiptID = nil; model.setStage(.review) }.buttonStyle(.borderedProminent)
+                } else {
+                    Button("再记一件") { editingReceiptID = nil; model.setStage(.input) }.buttonStyle(.bordered)
+                }
                 if model.stage == .receipt && model.drafts.isEmpty {
                     Button("完成") { editingReceiptID = nil; model.dismissCompletedReceipt() }
                         .buttonStyle(.borderedProminent)
@@ -527,6 +567,8 @@ struct ReceiptView: View {
                 }
             }.padding(13).background(AppStyle.surface)
         }
+        .onChange(of: editingReceiptID) { _, value in model.expandingEditor = value != nil; model.resizePanel?() }
+        .onDisappear { model.expandingEditor = false }
         .confirmationDialog(pendingUndo.map { undoPrompt($0) } ?? "撤销这次操作？",
                             isPresented: Binding(get: { pendingUndo != nil }, set: { if !$0 { pendingUndo = nil } })) {
             Button(pendingUndo.map { undoTitle($0) } ?? "撤销", role: .destructive) { if let receipt = pendingUndo { model.undo(receipt) }; pendingUndo = nil }
@@ -543,9 +585,14 @@ private struct ReceiptTimeEditor: View {
     @ViewState private var hasEnd: Bool
     @ViewState private var allDay: Bool
     let timeZone: String
-    let apply: (Date, Date?, Bool) -> Void
+    let preferences: TimePreferences
+    @ViewState private var edited: ExtractedEvent
+    let apply: (Date, Date?, Bool, ExtractedEvent) -> Void
     let cancel: () -> Void
-    init(event: ExtractedEvent, apply: @escaping (Date, Date?, Bool) -> Void, cancel: @escaping () -> Void) {
+    init(event: ExtractedEvent, preferences: TimePreferences,
+         apply: @escaping (Date, Date?, Bool, ExtractedEvent) -> Void, cancel: @escaping () -> Void) {
+        _edited = State(initialValue: event)
+        self.preferences = preferences
         let zone = TimeZone(identifier: event.timeZone) != nil ? event.timeZone : TimeZone.current.identifier
         let parsedStart = event.startLocal.flatMap { try? Temporal.parse($0, timeZone: zone, allDay: event.allDay) } ?? Date()
         let parsedEnd = event.endLocal.flatMap { try? Temporal.parse($0, timeZone: zone, allDay: event.allDay) }
@@ -559,18 +606,19 @@ private struct ReceiptTimeEditor: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("全天日程", isOn: $allDay).font(.caption)
-            DatePicker("开始", selection: $start, displayedComponents: allDay ? [.date] : [.date, .hourAndMinute]).font(.caption)
-            if !allDay {
+            Toggle("全天日程", isOn: $allDay).font(.caption).onChange(of: allDay) { _, value in edited.allDay = value }
+            DatePicker(edited.isDeadline == true ? "截止" : "开始", selection: $start, displayedComponents: allDay ? [.date] : [.date, .hourAndMinute]).font(.caption)
+            if !allDay && (edited.isDeadline != true || hasEnd) {
                 Toggle("设置结束时间", isOn: $hasEnd).font(.caption)
                 if hasEnd {
                     DatePicker("结束", selection: $end, displayedComponents: [.date, .hourAndMinute]).font(.caption)
                 }
             }
+            IndependentTimeEditor(event: $edited, anchor: start, preferences: preferences)
             HStack {
                 Spacer()
                 Button("取消", action: cancel).font(.caption)
-                Button("应用") { apply(start, hasEnd ? end : nil, allDay) }.buttonStyle(.borderedProminent).controlSize(.small)
+                Button("应用") { apply(start, hasEnd ? end : nil, allDay, edited) }.buttonStyle(.borderedProminent).controlSize(.small)
             }
         }.padding(.top, 4).environment(\.timeZone, TimeZone(identifier: timeZone) ?? .current)
     }
