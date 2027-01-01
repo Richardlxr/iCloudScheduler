@@ -161,11 +161,13 @@ public enum Temporal {
 }
 
 public enum DraftValidator {
-    public static func canAddAutomatically(_ drafts: [Draft], questions: [String], now: Date = Date(), allowConflicts: Bool = true) -> Bool {
+    public static func canAddAutomatically(_ drafts: [Draft], questions: [String], now: Date = Date(), allowConflicts: Bool = true,
+                                           allowOverwrite: Bool = true) -> Bool {
         // Changing or removing an existing event is never done unattended, however complete it looks.
         !drafts.isEmpty && drafts.allSatisfy {
             !$0.intent.touchesExistingEvent && $0.selected && $0.duplicateReason == nil && $0.event.timeConcern == nil
                 && errors($0, now: now).isEmpty && (allowConflicts || $0.conflicts.isEmpty)
+                && (allowOverwrite || $0.overwrites == nil)
                 && ((try? Temporal.interval($0.event).end) ?? .distantPast) > now
         }
     }
@@ -177,6 +179,7 @@ public enum DraftValidator {
     public static func reviewNotes(_ draft: Draft, now: Date = Date()) -> [String] {
         var notes: [String] = []
         if let duplicateReason = draft.duplicateReason { notes.append(duplicateReason) }
+        if let existing = draft.overwrites { notes.append(overwriteNote(existing)) }
         if let concern = draft.event.timeConcern { notes.append(concern) }
         // A locally resolved timeframe is a product default: visible for review, never a model assumption.
         if let timing = draft.event.timingNote, !timing.isEmpty { notes.append(timing) }
@@ -193,6 +196,9 @@ public enum DraftValidator {
             notes.append("时间冲突：\(draft.conflicts.joined(separator: "、"))")
         }
         return notes
+    }
+    public static func overwriteNote(_ existing: CalendarMatch) -> String {
+        "日历里已有相同日程〈\(existing.title) · \(existing.when)〉，将直接覆盖它，不会新增重复日程。"
     }
     /// A change acts on an event that already exists, so it needs a chosen target rather than a calendar.
     private static func changeErrors(_ draft: Draft, now: Date) -> [String] {

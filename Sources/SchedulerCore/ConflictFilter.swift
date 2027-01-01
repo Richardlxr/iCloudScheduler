@@ -8,9 +8,12 @@ public struct ExistingEntry: Equatable, Sendable {
     public var end: Date
     public var allDay: Bool
     public var source: Source
+    /// Writable, without invitees and not part of a series: safe to overwrite in place.
+    public var editable: Bool
 
-    public init(title: String, start: Date, end: Date, allDay: Bool, source: Source = .normal) {
+    public init(title: String, start: Date, end: Date, allDay: Bool, source: Source = .normal, editable: Bool = true) {
         self.title = title; self.start = start; self.end = end; self.allDay = allDay; self.source = source
+        self.editable = editable
     }
 }
 
@@ -58,6 +61,19 @@ public enum ConflictFilter {
         entries.filter { !isDayMarker($0) && !isNearDuplicate($0, title: title, interval: interval, allDay: allDay) }
             .prefix(limit)
             .map { $0.title.isEmpty ? "已有日程" : $0.title }
+    }
+
+    /// The one existing entry an addition should overwrite: an editable near-duplicate,
+    /// preferring an identical title, then the closest start.
+    public static func overwriteIndex(_ entries: [ExistingEntry], title: String, interval: DateInterval, allDay: Bool) -> Int? {
+        let needle = normalize(title)
+        return entries.indices
+            .filter { entries[$0].editable && entries[$0].source == .normal
+                && isNearDuplicate(entries[$0], title: title, interval: interval, allDay: allDay) }
+            .min { a, b in
+                let rank = { (i: Int) in (normalize(entries[i].title) == needle ? 0 : 1, abs(entries[i].start.timeIntervalSince(interval.start))) }
+                return rank(a) < rank(b)
+            }
     }
 
     static func similarTitles(_ lhs: String, _ rhs: String) -> Bool {

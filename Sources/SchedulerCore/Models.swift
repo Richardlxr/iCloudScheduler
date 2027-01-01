@@ -95,6 +95,12 @@ public struct AppPreferences: Codable, Sendable {
         get { confirmationRequired ?? false }
         set { confirmationRequired = newValue }
     }
+    public var overwriteConfirmationRequired: Bool?
+    /// A near-identical existing event is overwritten in place. Off: silently; on: only after review.
+    public var confirmBeforeOverwriting: Bool {
+        get { overwriteConfirmationRequired ?? false }
+        set { overwriteConfirmationRequired = newValue }
+    }
     public init() {}
 }
 
@@ -258,11 +264,16 @@ public struct EventSnapshot: Codable, Equatable, Sendable {
     public var notes: String
     public var calendarID: String
     public var partOfSeries: Bool
+    /// Kept so an overwritten event can get its own alarms and availability back.
+    public var alarms: [String]?
+    public var availability: Int?
     public init(title: String, startLocal: String, endLocal: String, allDay: Bool, timeZone: String,
-                location: String, notes: String, calendarID: String, partOfSeries: Bool) {
+                location: String, notes: String, calendarID: String, partOfSeries: Bool,
+                alarms: [String]? = nil, availability: Int? = nil) {
         self.title = title; self.startLocal = startLocal; self.endLocal = endLocal; self.allDay = allDay
         self.timeZone = timeZone; self.location = location; self.notes = notes
         self.calendarID = calendarID; self.partOfSeries = partOfSeries
+        self.alarms = alarms; self.availability = availability
     }
     public var when: String {
         let day = String(startLocal.prefix(10))
@@ -289,6 +300,12 @@ public struct Draft: Identifiable, Codable, Equatable, Sendable {
     /// Existing events this change message might mean, and the one the user picked.
     public var matches: [CalendarMatch]?
     public var targetID: String?
+    /// A near-identical event already in the calendar. An addition overwrites it instead of
+    /// creating a second copy, unless the user deliberately asked to add it again.
+    public var overwriteTarget: CalendarMatch?
+    public var overwrites: CalendarMatch? {
+        intent == .add && !usesReminders && duplicateReason == nil && event.recurrence == nil ? overwriteTarget : nil
+    }
     public var intent: EventAction { event.intent }
     public var target: CalendarMatch? { (matches ?? []).first { $0.id == targetID } }
     public var usesReminders: Bool { toReminders == true }

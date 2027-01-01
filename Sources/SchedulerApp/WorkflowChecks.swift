@@ -20,6 +20,9 @@ final class FixtureCalendar: CalendarAccess {
     func reminderLists() -> [CalendarChoice] { hasReminderAccess ? [.init(id: "fixture-list", title: "测试清单", source: "本地测试")] : [] }
     func refresh() {}
     func conflicts(for draft: Draft) throws -> [String] { conflictTitles }
+    var duplicateMatch: CalendarMatch?
+    var overwritten: [String] = []
+    func duplicate(for draft: Draft) throws -> CalendarMatch? { draft.intent == .add ? duplicateMatch : nil }
     var candidates: [CalendarMatch] = []
     var changed: [(String, Draft)] = []
     func matches(for draft: Draft, now: Date) throws -> [CalendarMatch] {
@@ -44,6 +47,13 @@ final class FixtureCalendar: CalendarAccess {
         }
         if outcome == "throw" { throw AppError("Synthetic calendar failure") }
         var result = receipt; result.status = outcome == "savedWarning" ? "saved" : outcome; result.message = "Synthetic \(outcome)"
+        if let target = receipt.draft.overwrites {
+            overwritten.append(target.id)
+            result.previous = EventSnapshot(title: target.title, startLocal: target.startLocal,
+                                            endLocal: target.endLocal ?? target.startLocal, allDay: target.allDay,
+                                            timeZone: target.timeZone, location: "", notes: "",
+                                            calendarID: "fixture-calendar", partOfSeries: false)
+        }
         if result.status == "saved" { result.fingerprint = "fp-\(saveCount)" }
         if outcome == "savedWarning" { result.warning = "Synthetic alarm mismatch" }
         return result
@@ -341,6 +351,33 @@ enum WorkflowChecks {
               duplicateCalendar.saveCount == 1 && duplicate.stage == .review && duplicate.reviewActionTitle == "确认再次添加")
         duplicate.confirmAndWriteSelected()
         check("the user may deliberately add the same schedule again", duplicateCalendar.saveCount == 2)
+        let existingWeekly = CalendarMatch(id: "existing-1", title: "周会", startLocal: "2035-07-16T10:00:00", endLocal: "2035-07-16T11:00:00",
+                                           allDay: false, timeZone: "Asia/Shanghai", calendarName: "测试日历", partOfSeries: false)
+        for ask in [false, true] {
+            let overwriteCalendar = FixtureCalendar(); overwriteCalendar.duplicateMatch = existingWeekly
+            let overwrite = AppModel(directory: root.appendingPathComponent("overwrite-\(ask)"), calendar: overwriteCalendar, readKey: { _ in "fixture" },
+                extractor: { _, _, _, _, zone, _ in
+                    Extraction(events: [.init(title: "周会", startLocal: "2035-07-16T10:00:00", endLocal: "2035-07-16T11:00:00", timeZone: zone)])
+                }, integrateSystem: false)
+            overwrite.preferences.calendarID = "fixture-calendar"
+            overwrite.preferences.runInBackground = true
+            overwrite.preferences.confirmBeforeOverwriting = ask
+            overwrite.text = "周会"
+            overwrite.analyze()
+            await settle { !overwrite.isGenerating }
+            if ask {
+                check("overwrite confirmation keeps a near-duplicate in review",
+                      overwriteCalendar.saveCount == 0 && overwrite.stage == .review && overwrite.reviewActionTitle == "覆盖已有日程"
+                        && overwrite.drafts.first.map { DraftValidator.reviewNotes($0).contains { $0.contains("将直接覆盖") } } == true)
+                overwrite.confirmAndWriteSelected()
+                check("confirmed overwrite targets the existing event once",
+                      overwriteCalendar.saveCount == 1 && overwriteCalendar.overwritten == ["existing-1"])
+            } else {
+                check("silent overwrite targets the existing event without review",
+                      overwriteCalendar.saveCount == 1 && overwriteCalendar.overwritten == ["existing-1"] && overwrite.stage != .review
+                        && overwrite.receipts.first?.previous?.title == "周会")
+            }
+        }
         let rejectedCalendar = FixtureCalendar()
         rejectedCalendar.outcome = "reject"
         let rejected = AppModel(directory: root.appendingPathComponent("rejected"), calendar: rejectedCalendar, integrateSystem: false)

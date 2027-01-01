@@ -19,11 +19,17 @@ protocol CalendarAccess {
     func reminderLists() -> [CalendarChoice]
     func refresh()
     func conflicts(for draft: Draft) throws -> [String]
+    /// A near-identical existing event that adding this draft would overwrite.
+    func duplicate(for draft: Draft) throws -> CalendarMatch?
     func matches(for draft: Draft, now: Date) throws -> [CalendarMatch]
     func save(_ receipt: OperationReceipt, allDayReminder: AllDayReminder) throws -> OperationReceipt
     func reschedule(_ receipt: OperationReceipt, event: ExtractedEvent, allDayReminder: AllDayReminder) throws -> OperationReceipt
     func reconcile(_ receipt: OperationReceipt) async throws -> OperationReceipt
     func undo(_ receipt: OperationReceipt) throws -> OperationReceipt
+}
+
+extension CalendarAccess {
+    func duplicate(for draft: Draft) throws -> CalendarMatch? { nil }
 }
 
 @MainActor
@@ -81,7 +87,74 @@ final class CalendarRepository: CalendarAccess {
         default: source = event.calendar?.allowsContentModifications == false ? .readOnly : .normal
         }
         return ExistingEntry(title: event.title ?? "", start: event.startDate, end: event.endDate,
-                             allDay: event.isAllDay, source: source)
+                             allDay: event.isAllDay, source: source,
+                             editable: event.calendar?.allowsContentModifications == true && !event.hasAttendees
+                                 && !event.hasRecurrenceRules)
+    }
+    func duplicate(for draft: Draft) throws -> CalendarMatch? {
+        guard hasAccess, draft.intent == .add, !draft.usesReminders, draft.duplicateReason == nil,
+              draft.event.recurrence == nil else { return nil }
+        let interval = try Temporal.interval(draft.event)
+        let predicate = store.predicateForEvents(withStart: interval.start.addingTimeInterval(-86400),
+                                                 end: interval.end.addingTimeInterval(86400), calendars: nil)
+        let events = store.events(matching: predicate).filter { $0.status != .canceled }
+        guard let index = ConflictFilter.overwriteIndex(events.map(Self.entry), title: draft.event.title,
+                                                        interval: interval, allDay: draft.event.allDay) else { return nil }
+        return Self.match(events[index])
+    }
+    /// The event shown for overwriting, only if it still looks exactly as it did and may be edited.
+    private func overwritable(_ target: CalendarMatch) -> EKEvent? {
+        guard let event = store.event(withIdentifier: target.id), event.status != .canceled,
+              !event.hasRecurrenceRules, event.calendar?.allowsContentModifications == true else { return nil }
+        let current = Self.match(event)
+        guard current.title == target.title, current.startLocal == target.startLocal, current.isEditable else { return nil }
+        return event
+    }
+    private static let markerPattern = try! NSRegularExpression(pattern: #"\n*\[iCloudScheduler:[0-9A-Fa-f-]+\]"#)
+    /// New notes replace the old ones; without new notes the old text stays. Old markers are dropped
+    /// so earlier receipts can no longer claim (and undo) this event.
+    static func overwriteNotes(existing: String?, event: ExtractedEvent, marker: String) -> String {
+        let fresh = [event.notes, event.plannedSummary ?? ""].filter { !$0.isEmpty }
+        if !fresh.isEmpty { return calendarNotes(event, marker: marker) }
+        let old = existing ?? ""
+        let kept = markerPattern.stringByReplacingMatches(in: old, range: NSRange(old.startIndex..., in: old), withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return [kept, marker].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+    private func overwriteEvent(_ receipt: OperationReceipt, existing event: EKEvent, allDayReminder: AllDayReminder) throws -> OperationReceipt {
+        let draft = receipt.draft
+        let interval = try Temporal.interval(draft.event)
+        _ = try calendar(event.calendar.calendarIdentifier)
+        var result = receipt
+        let previous = snapshot(event)
+        result.previous = previous
+        event.title = draft.event.title
+        Self.applyTime(interval: interval, allDay: draft.event.allDay, timeZone: draft.event.timeZone, to: event)
+        event.availability = draft.event.isPointReminder ? .free : .busy
+        let place = draft.event.location.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !place.isEmpty { event.location = place }
+        event.notes = Self.overwriteNotes(existing: event.notes, event: draft.event, marker: receipt.marker)
+        for alarm in event.alarms ?? [] { event.removeAlarm(alarm) }
+        for alarm in try Self.alarms(draft.event, start: interval.start, allDayReminder: allDayReminder, absolute: false) {
+            event.addAlarm(alarm)
+        }
+        let intendedAlarms = alarmValues(event.alarms)
+        try store.save(event, span: .thisEvent, commit: true)
+        // The event stays in its own calendar; later reads and edits look there.
+        result.draft.calendarID = event.calendar.calendarIdentifier
+        result.eventID = event.eventIdentifier
+        let fetched = try? find(result)
+        let verified = fetched?.count == 1 ? fetched?.first : nil
+        result.readBack = verified != nil
+        let confirmed = verified ?? event
+        result.eventID = confirmed.eventIdentifier ?? result.eventID
+        result.status = "saved"; result.fingerprint = fingerprint(confirmed)
+        result.message = "已覆盖日历里原有的〈\(previous.title)〉\(previous.when)，没有新增重复日程。"
+        if alarmValues(confirmed.alarms) != intendedAlarms {
+            result.warning = "已覆盖原有日程，但系统调整了提醒，请在日历中核对。"
+            result.message = result.warning!
+        }
+        return result
     }
     func save(_ receipt: OperationReceipt, allDayReminder: AllDayReminder) throws -> OperationReceipt {
         do {
@@ -169,7 +242,8 @@ final class CalendarRepository: CalendarAccess {
                              endLocal: Temporal.format(event.endDate, timeZone: zone, allDay: event.isAllDay),
                              allDay: event.isAllDay, timeZone: zone,
                              location: event.location ?? "", notes: event.notes ?? "",
-                             calendarID: event.calendar.calendarIdentifier, partOfSeries: event.hasRecurrenceRules)
+                             calendarID: event.calendar.calendarIdentifier, partOfSeries: event.hasRecurrenceRules,
+                             alarms: alarmValues(event.alarms), availability: event.availability.rawValue)
     }
     /// Applies normalized EventKit timing. All-day events in EventKit are floating (timeZone = nil)
     /// and normalized against `TimeZone.current`, so calendar day components are mapped into local time.
@@ -245,6 +319,9 @@ final class CalendarRepository: CalendarAccess {
     }
     private func saveEvent(_ receipt: OperationReceipt, allDayReminder: AllDayReminder) throws -> OperationReceipt {
         let draft = receipt.draft
+        if let target = draft.overwrites, let existing = overwritable(target) {
+            return try overwriteEvent(receipt, existing: existing, allDayReminder: allDayReminder)
+        }
         let interval = try Temporal.interval(draft.event)
         let target = try calendar(draft.calendarID)
         let event = EKEvent(eventStore: store)
@@ -490,6 +567,7 @@ final class CalendarRepository: CalendarAccess {
         case .cancel: return try undoCancel(receipt)
         case .add: break
         }
+        if receipt.previous != nil, !receipt.draft.usesReminders { return try undoOverwrite(receipt) }
         guard let originalFingerprint = receipt.fingerprint else { throw AppError("这条记录无法安全自动撤销，请在系统日历处理。") }
         if receipt.draft.usesReminders {
             guard hasReminderAccess else { throw AppError("需要提醒事项权限。") }
@@ -512,6 +590,42 @@ final class CalendarRepository: CalendarAccess {
         var result = receipt; result.status = "undone"
         result.message = series ? "已撤销本应用创建的整个重复日程。" : "已撤销本应用创建且未被修改的事件。"
         return result
+    }
+    /// Puts an overwritten event back, but only if it is still exactly as this app left it.
+    private func undoOverwrite(_ receipt: OperationReceipt) throws -> OperationReceipt {
+        guard hasAccess else { throw AppError("需要日历权限。") }
+        guard let previous = receipt.previous, let fingerprint = receipt.fingerprint else {
+            throw AppError("没有保留覆盖前的内容，无法恢复。")
+        }
+        let matches = try find(receipt)
+        guard matches.count == 1, let event = matches.first, !event.hasRecurrenceRules,
+              self.fingerprint(event) == fingerprint else { throw AppError("这条日程在覆盖之后又被改动过，已停止恢复。") }
+        _ = try calendar(event.calendar.calendarIdentifier)
+        event.title = previous.title
+        event.startDate = try Temporal.parse(previous.startLocal, timeZone: previous.timeZone, allDay: previous.allDay)
+        event.endDate = try Temporal.parse(previous.endLocal, timeZone: previous.timeZone, allDay: previous.allDay)
+        event.isAllDay = previous.allDay
+        event.timeZone = previous.allDay ? nil : TimeZone(identifier: previous.timeZone)
+        event.location = previous.location.isEmpty ? nil : previous.location
+        event.notes = previous.notes.isEmpty ? nil : previous.notes
+        if let raw = previous.availability, let value = EKEventAvailability(rawValue: raw) { event.availability = value }
+        if let alarms = previous.alarms {
+            for alarm in event.alarms ?? [] { event.removeAlarm(alarm) }
+            for value in alarms { if let alarm = Self.alarm(from: value) { event.addAlarm(alarm) } }
+        }
+        try store.save(event, span: .thisEvent, commit: true)
+        var result = receipt; result.status = "undone"
+        result.message = "已把〈\(previous.title)〉恢复为覆盖前的内容（\(previous.when)）。"
+        return result
+    }
+    static func alarm(from value: String) -> EKAlarm? {
+        let parts = value.split(separator: ":", maxSplits: 1)
+        guard parts.count == 2, let number = Double(parts[1]) else { return nil }
+        switch parts[0] {
+        case "absolute": return EKAlarm(absoluteDate: Date(timeIntervalSince1970: number))
+        case "relative": return EKAlarm(relativeOffset: number)
+        default: return nil
+        }
     }
     /// Puts a moved event back, but only if it is still exactly where this app left it.
     private func undoUpdate(_ receipt: OperationReceipt) throws -> OperationReceipt {

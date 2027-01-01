@@ -384,6 +384,7 @@ struct ReceiptView: View {
     }
     private func undoTitle(_ receipt: OperationReceipt) -> String {
         switch receipt.draft.intent {
+        case .add where receipt.previous != nil: "恢复被覆盖的日程"
         case .add: model.stage == .receipt ? "撤销" : "撤销这项添加"
         case .update: "改回原来的时间"
         case .cancel: "恢复这条日程"
@@ -391,6 +392,7 @@ struct ReceiptView: View {
     }
     private func undoPrompt(_ receipt: OperationReceipt) -> String {
         switch receipt.draft.intent {
+        case .add where receipt.previous != nil: "把〈\(receipt.previous?.title ?? "日程")〉恢复为覆盖前的内容？"
         case .add: "撤销本应用添加的这项日程？"
         case .update: "把这条日程改回 \(receipt.previous?.when ?? "原来的时间")？"
         case .cancel: "恢复被取消的〈\(receipt.previous?.title ?? "日程")〉？"

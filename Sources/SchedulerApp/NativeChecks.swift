@@ -371,6 +371,22 @@ enum NativeChecks {
             var silent = report; silent.allDay = true; silent.explicitReminder = true; silent.remindAtLocal = nil
             return try CalendarRepository.alarms(silent, start: Temporal.interval(report).start, allDayReminder: .init(), absolute: false).isEmpty
         }
+        check("overwrite keeps old notes without new ones and drops earlier markers") {
+            var bare = report; bare.notes = ""; bare.plannedLocal = nil
+            let old = "带上电脑\n\n[iCloudScheduler:11111111-2222-3333-4444-555555555555]"
+            return CalendarRepository.overwriteNotes(existing: old, event: bare, marker: "[fixture]") == "带上电脑\n\n[fixture]"
+                && CalendarRepository.overwriteNotes(existing: nil, event: bare, marker: "[fixture]") == "[fixture]"
+        }
+        check("overwrite with new notes replaces the old text") {
+            CalendarRepository.overwriteNotes(existing: "旧备注", event: report, marker: "[fixture]")
+                == CalendarRepository.calendarNotes(report, marker: "[fixture]")
+        }
+        check("stored alarm values round-trip for undoing an overwrite") {
+            let absolute = CalendarRepository.alarm(from: "absolute:2000000000")
+            let relative = CalendarRepository.alarm(from: "relative:-900")
+            return absolute?.absoluteDate == Date(timeIntervalSince1970: 2_000_000_000) && relative?.relativeOffset == -900
+                && CalendarRepository.alarm(from: "bogus") == nil
+        }
         print("\n\(passed) native checks passed, \(failed) failed. Synthetic local fixtures only; no Keychain, model calls or EventKit access.")
         return failed == 0 ? 0 : 1
     }

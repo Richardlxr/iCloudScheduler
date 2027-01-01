@@ -242,6 +242,9 @@ struct CalendarSettingsView: View {
                     if model.preferences.runInBackground { Text("后台运行会直接添加，存在冲突或失败时弹窗。").font(.caption2).foregroundStyle(.secondary) }
                     Text("关闭时，新增日程自动写入并展示轻量核对卡片，可一键改时间或撤销；改期和取消始终先确认。").font(.caption2).foregroundStyle(.secondary)
                     Toggle("添加前检查时间冲突", isOn: $model.preferences.checkConflicts)
+                    Toggle("覆盖已有相同日程前先确认", isOn: $model.preferences.confirmBeforeOverwriting)
+                        .onChange(of: model.preferences.confirmBeforeOverwriting) { _, _ in model.persistPreferences() }
+                    Text("日历里已有标题相近、时间几乎相同的日程时，会直接覆盖它而不是再添加一条。关闭时静默覆盖，可在记录中恢复原内容。").font(.caption2).foregroundStyle(.secondary)
                 }.padding(8)
             }
             GroupBox("待办与提醒事项") {

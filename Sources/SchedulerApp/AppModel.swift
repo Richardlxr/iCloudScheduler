@@ -215,6 +215,9 @@ final class AppModel: ObservableObject {
         if intents == [.update] { return selectedDrafts.count == 1 ? "确认改期" : "确认改期 \(selectedDrafts.count) 项" }
         if intents.contains(where: \.touchesExistingEvent) { return "确认处理 \(selectedDrafts.count) 项" }
         if selectedDrafts.contains(where: { $0.duplicateReason != nil }) { return "确认再次添加" }
+        if selectedDrafts.contains(where: { $0.overwrites != nil }) {
+            return selectedDrafts.count == 1 ? "覆盖已有日程" : "确认处理 \(selectedDrafts.count) 项（含覆盖）"
+        }
         if selectedDrafts.contains(where: { !$0.conflicts.isEmpty }) { return selectedDrafts.count == 1 ? "仍然添加" : "仍然添加 \(selectedDrafts.count) 项" }
         if selectedDrafts.allSatisfy(\.usesReminders) { return "加入提醒事项" }
         if selectedDrafts.contains(where: \.usesReminders) { return "添加 \(selectedDrafts.count) 项" }
@@ -238,10 +241,14 @@ final class AppModel: ObservableObject {
         // Refresh before acknowledging. If the conflict changed since it was shown, display it first.
         let previous = selectedDrafts.map { $0.conflicts }
         let priorDuplicates = selectedDrafts.map(\.duplicateReason)
+        let priorOverwrites = selectedDrafts.map(\.overwrites)
         detectRepeatedAdditions()
         refreshConflicts(notify: false)
         guard previous == selectedDrafts.map({ $0.conflicts }) else {
             reportFailure("冲突已变化", "请检查更新后的冲突，再选择仍然添加。"); return
+        }
+        guard priorOverwrites == selectedDrafts.map(\.overwrites) else {
+            reportFailure("已有日程已变化", "日历里可覆盖的相同日程有变化，请核对后再确认。"); return
         }
         if selectedDrafts.map(\.duplicateReason) != priorDuplicates && selectedDrafts.contains(where: { $0.duplicateReason != nil }) {
             reportFailure("可能重复", "近期记录里有相同的安排，请核对后确认。")
@@ -827,12 +834,13 @@ final class AppModel: ObservableObject {
             // Independent additions may proceed even if a sibling needs attention.
             let ready = Set(drafts.filter {
                 ($0.usesReminders ? calendar.hasReminderAccess : calendar.hasAccess)
-                    && DraftValidator.canAddAutomatically([$0], questions: [])
+                    && DraftValidator.canAddAutomatically([$0], questions: [], allowOverwrite: !preferences.confirmBeforeOverwriting)
             }.map(\.id))
             guard !ready.isEmpty else {
                 setStage(.review)
                 let missingAccess = drafts.contains { $0.usesReminders ? !calendar.hasReminderAccess : !calendar.hasAccess }
-                let reason = drafts.compactMap(\.duplicateReason).first ?? drafts.compactMap(\.event.timeConcern).first ?? drafts.flatMap { DraftValidator.errors($0) }.first ?? "时间可能已经过去，请看一下原文和日期。"
+                let reason = drafts.compactMap(\.duplicateReason).first ?? drafts.compactMap(\.overwrites).first.map(DraftValidator.overwriteNote)
+                    ?? drafts.compactMap(\.event.timeConcern).first ?? drafts.flatMap { DraftValidator.errors($0) }.first ?? "时间可能已经过去，请看一下原文和日期。"
                 reportFailure("尚未写入", missingAccess ? "请允许访问所选日历或提醒事项清单。" : reason)
                 return
             }
@@ -1141,7 +1149,7 @@ final class AppModel: ObservableObject {
         refreshConflicts(notify: false)
         detectRepeatedAdditions()
         if draft.intent.touchesExistingEvent || drafts.first?.duplicateReason != nil || event.timeConcern != nil ||
-            !DraftValidator.canAddAutomatically([draft], questions: []) {
+            !DraftValidator.canAddAutomatically([draft], questions: [], allowOverwrite: !preferences.confirmBeforeOverwriting) {
             resolveTargets()
             setStage(.review)
             persistDraft()
@@ -1287,6 +1295,8 @@ final class AppModel: ObservableObject {
         guard !writing else { return }
         var newConflict = false
         for i in drafts.indices {
+            // Overwrite detection is deduplication, not conflict checking, so it always runs.
+            drafts[i].overwriteTarget = (try? calendar.duplicate(for: drafts[i])) ?? nil
             let old = drafts[i].conflicts
             let next = preferences.checkConflicts && drafts[i].intent != .cancel ? (try? calendar.conflicts(for: drafts[i])) ?? [] : []
             drafts[i].conflicts = next
@@ -1333,7 +1343,7 @@ final class AppModel: ObservableObject {
     private static func summaryLabel(for receipts: [OperationReceipt]) -> String {
         let saved = receipts.filter { $0.status == "saved" }
         if saved.count == 1, let first = saved.first {
-            return "已添加：\(first.draft.event.title) · \(briefWhen(first.draft.event))"
+            return (first.previous == nil ? "已添加：" : "已覆盖：") + "\(first.draft.event.title) · \(briefWhen(first.draft.event))"
         }
         return "已添加 \(saved.count) 项日程"
     }
