@@ -15,9 +15,9 @@
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/Richardlxr/iCloudScheduler/releases/latest) 下载 `iCloudScheduler-0.8.0-macos-universal.dmg`，打开后将 `iCloudScheduler.app` 拖到 `Applications`。也提供 ZIP 压缩包。需要 **macOS 14+，Apple Silicon（M 系列芯片）或 Intel Mac**。
+前往 [GitHub Releases](https://github.com/Richardlxr/iCloudScheduler/releases/latest) 下载 `iCloudScheduler-0.9.0-macos-universal.dmg`，打开后将 `iCloudScheduler.app` 拖到 `Applications`。也提供 ZIP 压缩包。需要 **macOS 14+，Apple Silicon（M 系列芯片）或 Intel Mac**。
 
-应用和 DMG 使用与 0.7.1 相同团队的 Apple Developer ID 签名。0.8.0 未经 Apple 公证，首次从网页下载并打开时可能受到 macOS 限制。已有用户可在“设置 → 软件更新”中检查更新。
+应用和 DMG 使用与 0.8.0 相同团队的 Apple Developer ID 签名。0.9.0 未经 Apple 公证，首次从网页下载并打开时可能受到 macOS 限制。已有用户可在“设置 → 软件更新”中检查更新。
 
 ## 构建与运行
 
@@ -96,7 +96,7 @@ codesign --force --sign - "$checks_binary"
 
 在已有 Sparkle 缓存的 Mac 上可运行 `scripts/check-offline.sh`。它只在临时目录中构建，使用合成输入、测试日历和离屏窗口。最新结果见[产品方案与实施记录](docs/personal-scheduling-assistant.md#实施记录)。
 
-[0.8.0](docs/releases/v0.8.0.md) 使用合成模型和隔离测试日历，605 项离线检查全部通过。真实云模型、跨设备同步和通知送达仍需另行验证。详见 [开发与验证说明](docs/development.md)、[v0.3.0 发布核验](docs/research/release-v0.3.0-validation.md)及 [v0.2.0 更新流程核验](docs/research/release-v0.2.0-validation.md)。
+[0.9.0](docs/releases/v0.9.0.md) 使用合成模型和隔离测试日历，635 项离线检查全部通过。真实云模型、跨设备同步和通知送达仍需另行验证。详见 [开发与验证说明](docs/development.md)、[v0.3.0 发布核验](docs/research/release-v0.3.0-validation.md)及 [v0.2.0 更新流程核验](docs/research/release-v0.2.0-validation.md)。
 
 窗口记忆、可选提交快捷键、后台处理和自定义全天提醒的后续验证见 [后台流程验收记录](docs/research/background-validation.md)。输入框、附件读取与短期提醒换算的验证见 [输入与时限验收记录](docs/research/capture-and-timing-validation.md)；时段、截止、农历、重复与提醒事项的验证见 [提醒场景验收记录](docs/research/reminder-scenarios-validation.md)；改期与取消的验证见 [改期与取消验收记录](docs/research/change-and-cancel-validation.md)。
 

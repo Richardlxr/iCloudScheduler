@@ -11,7 +11,7 @@
 - 更新源固定为 `https://github.com/Richardlxr/iCloudScheduler/releases/latest/download/appcast.xml`。发布时必须包含名为 `appcast.xml` 的签名附件，且与 DMG 同属一个 release。
 - feed 只引用同仓库不可复用的版本 tag 中的 Universal DMG。发布后的包或清单不可手工修改；任何修改必须重新签名。
 - ad-hoc 构建为加载官方已签名 Sparkle 框架，单独使用 `iCloudScheduler-adhoc.entitlements` 放开 Library Validation。指定 `SIGNING_IDENTITY` 时使用原权限文件、按内部工具到框架到主应用顺序签名。Sparkle 更新签名不能替代 Apple Developer ID、公证和系统权限。
-- 自 0.7.0 起，公开发布的应用与 DMG 使用团队 `9S948B2LF8` 的 Developer ID Application 签名。更新时保持团队和 Bundle ID 不变。公证和票据装订需要单独核验，0.8.0 使用 Developer ID 签名，未进行 Apple 公证。
+- 自 0.7.0 起，公开发布的应用与 DMG 使用团队 `9S948B2LF8` 的 Developer ID Application 签名。更新时保持团队和 Bundle ID 不变。公证和票据装订需要单独核验，0.8.0 与 0.9.0 使用 Developer ID 签名，未进行 Apple 公证。
 
 ## 发布步骤
 
