@@ -591,6 +591,7 @@ check("drafts stored before change support still decode as plain additions") {
 
 runChineseScenarios()
 runDayPartReminderChecks()
+runConflictFilterChecks()
 
 print("\n\(passed) passed, \(failed) failed. Offline checks only; no API keys or calendars accessed.")
 if failed > 0 { exit(1) }

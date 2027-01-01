@@ -66,9 +66,22 @@ final class CalendarRepository: CalendarAccess {
         guard hasAccess, !draft.usesReminders, !draft.event.isPointReminder else { return [] }
         let interval = try Temporal.interval(draft.event)
         let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: nil)
-        return store.events(matching: predicate).filter {
+        let overlapping = store.events(matching: predicate).filter {
             $0.availability != .free && $0.status != .canceled && $0.startDate < interval.end && $0.endDate > interval.start
-        }.prefix(8).map { $0.title ?? "已有日程" }
+        }
+        // Holidays, birthdays and the same entry recorded earlier are not conflicts.
+        return ConflictFilter.blocking(overlapping.map(Self.entry), title: draft.event.title,
+                                       interval: interval, allDay: draft.event.allDay)
+    }
+    private static func entry(_ event: EKEvent) -> ExistingEntry {
+        let source: ExistingEntry.Source
+        switch event.calendar?.type {
+        case .birthday: source = .birthday
+        case .subscription: source = .subscription
+        default: source = event.calendar?.allowsContentModifications == false ? .readOnly : .normal
+        }
+        return ExistingEntry(title: event.title ?? "", start: event.startDate, end: event.endDate,
+                             allDay: event.isAllDay, source: source)
     }
     func save(_ receipt: OperationReceipt, allDayReminder: AllDayReminder) throws -> OperationReceipt {
         do {
